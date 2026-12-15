@@ -5,6 +5,8 @@ import type { NganEngine } from './index.js';
 import type {
   AudioChunkAnalysisResult,
   AudioChunkDescriptor,
+  CppsAnalysis,
+  CppsOptions,
   FilterBankMatrix,
   FilterBankSpectrogramOptions,
   FormantOptions,
@@ -20,9 +22,14 @@ import type {
   MfccResult,
   PitchOptions,
   PitchTier,
+  PowerCepstrogram,
   SampleArray,
+  SpectralAnalysis,
+  SpectralOptions,
   Spectrogram,
   SpectrogramOptions,
+  VoiceReport,
+  VoiceReportOptions,
 } from './types.js';
 
 function createAbortError(): Error {
@@ -195,6 +202,33 @@ function trimHarmonicity(
   };
 }
 
+function findCoreColumnRange(
+  nt: number,
+  t1: number,
+  dt: number,
+  offset: number,
+  coreStart: number,
+  coreEnd: number,
+  isLast: boolean,
+): { start: number; end: number; firstTime: number | null } {
+  let start = -1;
+  let end = 0;
+  let firstTime: number | null = null;
+  for (let col = 0; col < nt; col++) {
+    const t = offset + t1 + col * dt;
+    if (inCoreWindow(t, coreStart, coreEnd, isLast)) {
+      if (start < 0) {
+        start = col;
+        firstTime = t;
+      }
+      end = col + 1;
+    } else if (start >= 0) {
+      break;
+    }
+  }
+  return start < 0 ? { start: 0, end: 0, firstTime: null } : { start, end, firstTime };
+}
+
 function trimSpectrogram(
   sg: Spectrogram,
   offset: number,
@@ -204,23 +238,28 @@ function trimSpectrogram(
 ): Spectrogram {
   const nt = sg.numberOfTimeFrames;
   const nf = sg.numberOfFrequencyBands;
-  const keptCols: number[] = [];
-  let firstTime: number | null = null;
-  for (let col = 0; col < nt; col++) {
-    const t = offset + sg.t1 + col * sg.dt;
-    if (inCoreWindow(t, coreStart, coreEnd, isLast)) {
-      if (firstTime === null) firstTime = t;
-      keptCols.push(col);
-    }
-  }
-  const ntOut = keptCols.length;
-  const power = new Array<number>(nf * ntOut);
+  const { start, end, firstTime } = findCoreColumnRange(
+    nt,
+    sg.t1,
+    sg.dt,
+    offset,
+    coreStart,
+    coreEnd,
+    isLast,
+  );
+  const ntOut = end - start;
+  const power = new Float64Array(nf * ntOut);
   let maxPower = 0;
-  for (let b = 0; b < nf; b++) {
-    for (let j = 0; j < ntOut; j++) {
-      const p = sg.power[b * nt + keptCols[j]!] ?? 0;
-      power[b * ntOut + j] = p;
-      if (p > maxPower) maxPower = p;
+  if (ntOut > 0) {
+    const src = sg.power;
+    for (let b = 0; b < nf; b++) {
+      const srcRow = b * nt + start;
+      const dstRow = b * ntOut;
+      power.set(src.subarray(srcRow, srcRow + ntOut), dstRow);
+      for (let j = 0; j < ntOut; j++) {
+        const p = power[dstRow + j]!;
+        if (p > maxPower) maxPower = p;
+      }
     }
   }
   return {
@@ -244,20 +283,22 @@ function trimFilterBank(
 ): FilterBankMatrix {
   const nt = fb.numberOfTimeFrames;
   const nf = fb.numberOfFilters;
-  const keptCols: number[] = [];
-  let firstTime: number | null = null;
-  for (let col = 0; col < nt; col++) {
-    const t = offset + fb.t1 + col * fb.dt;
-    if (inCoreWindow(t, coreStart, coreEnd, isLast)) {
-      if (firstTime === null) firstTime = t;
-      keptCols.push(col);
-    }
-  }
-  const ntOut = keptCols.length;
-  const values = new Array<number>(nf * ntOut);
-  for (let b = 0; b < nf; b++) {
-    for (let j = 0; j < ntOut; j++) {
-      values[b * ntOut + j] = fb.values[b * nt + keptCols[j]!] ?? -300;
+  const { start, end, firstTime } = findCoreColumnRange(
+    nt,
+    fb.t1,
+    fb.dt,
+    offset,
+    coreStart,
+    coreEnd,
+    isLast,
+  );
+  const ntOut = end - start;
+  const values = new Float64Array(nf * ntOut);
+  if (ntOut > 0) {
+    const src = fb.values;
+    for (let b = 0; b < nf; b++) {
+      const srcRow = b * nt + start;
+      values.set(src.subarray(srcRow, srcRow + ntOut), b * ntOut);
     }
   }
   return {
@@ -295,6 +336,68 @@ function trimMfcc(
   };
 }
 
+function trimCepstrogram(
+  pc: PowerCepstrogram,
+  offset: number,
+  coreStart: number,
+  coreEnd: number,
+  isLast: boolean,
+): PowerCepstrogram {
+  const nt = pc.numberOfTimeFrames;
+  const nq = pc.numberOfQuefrencyBins;
+  const { start, end, firstTime } = findCoreColumnRange(
+    nt,
+    pc.t1,
+    pc.dt,
+    offset,
+    coreStart,
+    coreEnd,
+    isLast,
+  );
+  const ntOut = end - start;
+  const power = new Float64Array(nq * ntOut);
+  let maxPower = 0;
+  if (ntOut > 0) {
+    const src = pc.power;
+    for (let q = 0; q < nq; q++) {
+      const srcRow = q * nt + start;
+      const dstRow = q * ntOut;
+      power.set(src.subarray(srcRow, srcRow + ntOut), dstRow);
+      for (let j = 0; j < ntOut; j++) {
+        const p = power[dstRow + j]!;
+        if (p > maxPower) maxPower = p;
+      }
+    }
+  }
+  return {
+    t1: firstTime ?? coreStart,
+    dt: pc.dt,
+    numberOfTimeFrames: ntOut,
+    q1: pc.q1,
+    dq: pc.dq,
+    numberOfQuefrencyBins: nq,
+    maxPower,
+    power,
+  };
+}
+
+function trimVoiceReport(
+  vr: VoiceReport,
+  offset: number,
+  coreStart: number,
+  coreEnd: number,
+  isLast: boolean,
+): VoiceReport {
+  const pulses: number[] = [];
+  for (const p of vr.pulses) {
+    const t = offset + p;
+    if (inCoreWindow(t, coreStart, coreEnd, isLast)) {
+      pulses.push(t);
+    }
+  }
+  return { ...vr, pulses };
+}
+
 function resolveOpt<T>(
   opt: boolean | T | undefined,
   defaultEnabled: boolean,
@@ -308,21 +411,18 @@ function resolveOpt<T>(
 }
 
 /**
- * Analyze one overlap-save chunk on `engine`, shifting timestamps to absolute
- * recording time and trimming the overlap margins cleanly.
+ * Analyze a pre-sliced overlap-save chunk (`samples[sliceStartSample..sliceEndSample]`)
+ * on `engine`, shifting timestamps to absolute recording time, trimming overlap
+ * margins, and automatically reusing cached WASM intermediates across all
+ * enabled analyses in the chunk.
  */
-export function analyzeAudioChunk(
+export function analyzeAudioChunkSlice(
   engine: NganEngine,
-  samples: SampleArray,
+  slice: SampleArray,
   sampleRate: number,
   descriptor: AudioChunkDescriptor,
   options: LongAudioAnalysisOptions = {},
 ): AudioChunkAnalysisResult {
-  const slice = sliceSamples(
-    samples,
-    descriptor.sliceStartSample,
-    descriptor.sliceEndSample,
-  );
   engine.writeSamples(slice);
 
   const offset = descriptor.sliceStartTime;
@@ -346,21 +446,11 @@ export function analyzeAudioChunk(
     );
   }
 
+  // Voice/Pitch group: pitch -> harmonicity -> voiceReport share cached intermediates.
   const pitchOpts = resolveOpt<PitchOptions>(options.pitch, true);
   if (pitchOpts) {
     out.pitch = trimPitch(
       engine.analyzeActivePitch(sampleRate, pitchOpts),
-      offset,
-      descriptor.coreStartTime,
-      descriptor.coreEndTime,
-      isLast,
-    );
-  }
-
-  const formantOpts = resolveOpt<FormantOptions>(options.formants, true);
-  if (formantOpts) {
-    out.formants = trimFormants(
-      engine.analyzeActiveFormants(sampleRate, formantOpts),
       offset,
       descriptor.coreStartTime,
       descriptor.coreEndTime,
@@ -379,6 +469,46 @@ export function analyzeAudioChunk(
     );
   }
 
+  const vrOpts = resolveOpt<VoiceReportOptions>(options.voiceReport, false);
+  if (vrOpts) {
+    out.voiceReport = trimVoiceReport(
+      engine.analyzeActiveVoiceReport(sampleRate, vrOpts),
+      offset,
+      descriptor.coreStartTime,
+      descriptor.coreEndTime,
+      isLast,
+    );
+  }
+
+  // Formants + CPPS share resampled & pre-emphasized signal when cutoffs match.
+  const formantOpts = resolveOpt<FormantOptions>(options.formants, true);
+  if (formantOpts) {
+    out.formants = trimFormants(
+      engine.analyzeActiveFormants(sampleRate, formantOpts),
+      offset,
+      descriptor.coreStartTime,
+      descriptor.coreEndTime,
+      isLast,
+    );
+  }
+
+  const cppsOpts = resolveOpt<CppsOptions>(options.cpps, false);
+  if (cppsOpts) {
+    const rawCpps = engine.analyzeActiveCpps(sampleRate, cppsOpts);
+    out.cpps = {
+      cppsDb: rawCpps.cppsDb,
+      cepstrogram: rawCpps.cepstrogram
+        ? trimCepstrogram(
+            rawCpps.cepstrogram,
+            offset,
+            descriptor.coreStartTime,
+            descriptor.coreEndTime,
+            isLast,
+          )
+        : null,
+    };
+  }
+
   const sgOpts = resolveOpt<SpectrogramOptions>(options.spectrogram, false);
   if (sgOpts) {
     out.spectrogram = trimSpectrogram(
@@ -390,10 +520,26 @@ export function analyzeAudioChunk(
     );
   }
 
+  // Filterbank group: mel + bark share one STFT pass; mfcc reuses MelSpectrogram.
   const melOpts = resolveOpt<FilterBankSpectrogramOptions>(
     options.melSpectrogram,
     false,
   );
+  const barkOpts = resolveOpt<FilterBankSpectrogramOptions>(
+    options.barkSpectrogram,
+    false,
+  );
+  const mfccOpts = resolveOpt<MfccOptions>(options.mfcc, false);
+  if (barkOpts && (melOpts || mfccOpts)) {
+    const effectiveMel: FilterBankSpectrogramOptions = melOpts ?? {
+      windowLength: mfccOpts!.windowLength,
+      timeStep: mfccOpts!.timeStep,
+      positionOfFirstFilter: mfccOpts!.positionOfFirstFilter,
+      distanceBetweenFilters: mfccOpts!.distanceBetweenFilters,
+      maximumFrequency: mfccOpts!.maximumFrequency,
+    };
+    engine.prepareActiveMelAndBark(sampleRate, effectiveMel, barkOpts);
+  }
   if (melOpts) {
     out.melSpectrogram = trimFilterBank(
       engine.analyzeActiveMelSpectrogram(sampleRate, melOpts),
@@ -403,11 +549,6 @@ export function analyzeAudioChunk(
       isLast,
     );
   }
-
-  const barkOpts = resolveOpt<FilterBankSpectrogramOptions>(
-    options.barkSpectrogram,
-    false,
-  );
   if (barkOpts) {
     out.barkSpectrogram = trimFilterBank(
       engine.analyzeActiveBarkSpectrogram(sampleRate, barkOpts),
@@ -417,8 +558,6 @@ export function analyzeAudioChunk(
       isLast,
     );
   }
-
-  const mfccOpts = resolveOpt<MfccOptions>(options.mfcc, false);
   if (mfccOpts) {
     out.mfcc = trimMfcc(
       engine.analyzeActiveMfcc(sampleRate, mfccOpts),
@@ -429,7 +568,31 @@ export function analyzeAudioChunk(
     );
   }
 
+  const spectralOpts = resolveOpt<SpectralOptions>(options.spectral, false);
+  if (spectralOpts) {
+    out.spectral = engine.analyzeActiveSpectral(sampleRate, spectralOpts);
+  }
+
   return out;
+}
+
+/**
+ * Analyze one overlap-save chunk on `engine`, shifting timestamps to absolute
+ * recording time and trimming the overlap margins cleanly.
+ */
+export function analyzeAudioChunk(
+  engine: NganEngine,
+  samples: SampleArray,
+  sampleRate: number,
+  descriptor: AudioChunkDescriptor,
+  options: LongAudioAnalysisOptions = {},
+): AudioChunkAnalysisResult {
+  const slice = sliceSamples(
+    samples,
+    descriptor.sliceStartSample,
+    descriptor.sliceEndSample,
+  );
+  return analyzeAudioChunkSlice(engine, slice, sampleRate, descriptor, options);
 }
 
 /**
@@ -513,18 +676,18 @@ export function mergeChunkAnalyses(
       const ref = valid[0]!;
       const nf = ref.numberOfFrequencyBands;
       const totalCols = valid.reduce((s, sg) => s + sg.numberOfTimeFrames, 0);
-      const power = new Array<number>(nf * totalCols);
+      const power = new Float64Array(nf * totalCols);
       let maxPower = 0;
       let colOffset = 0;
       for (const sg of valid) {
         const cols = sg.numberOfTimeFrames;
         const bands = Math.min(nf, sg.numberOfFrequencyBands);
+        if (sg.maxPower > maxPower) maxPower = sg.maxPower;
         for (let b = 0; b < bands; b++) {
-          for (let col = 0; col < cols; col++) {
-            const p = sg.power[b * cols + col] ?? 0;
-            power[b * totalCols + colOffset + col] = p;
-            if (p > maxPower) maxPower = p;
-          }
+          power.set(
+            sg.power.subarray(b * cols, (b + 1) * cols),
+            b * totalCols + colOffset,
+          );
         }
         colOffset += cols;
       }
@@ -547,7 +710,7 @@ export function mergeChunkAnalyses(
         df: 0,
         numberOfFrequencyBands: 0,
         maxPower: 0,
-        power: [],
+        power: new Float64Array(0),
       };
     }
   }
@@ -567,21 +730,23 @@ export function mergeChunkAnalyses(
         f1: 0,
         df: 0,
         numberOfFilters: 0,
-        values: [],
+        values: new Float64Array(0),
       };
     }
     const ref = valid[0]!;
     const nf = ref.numberOfFilters;
     const totalCols = valid.reduce((s, fb) => s + fb.numberOfTimeFrames, 0);
-    const values = new Array<number>(nf * totalCols);
+    const values = new Float64Array(nf * totalCols);
+    values.fill(-300);
     let colOffset = 0;
     for (const fb of valid) {
       const cols = fb.numberOfTimeFrames;
       const bands = Math.min(nf, fb.numberOfFilters);
       for (let b = 0; b < bands; b++) {
-        for (let col = 0; col < cols; col++) {
-          values[b * totalCols + colOffset + col] = fb.values[b * cols + col] ?? -300;
-        }
+        values.set(
+          fb.values.subarray(b * cols, (b + 1) * cols),
+          b * totalCols + colOffset,
+        );
       }
       colOffset += cols;
     }
@@ -616,6 +781,154 @@ export function mergeChunkAnalyses(
       fmaxMel: first?.fmaxMel ?? 0,
       frames,
     };
+  }
+
+  if (chunks.some((c) => c.cpps !== undefined)) {
+    let dbSum = 0;
+    let dbWeight = 0;
+    const cepChunks: PowerCepstrogram[] = [];
+    for (const c of chunks) {
+      if (!c.cpps) continue;
+      if (c.cpps.cppsDb !== null && Number.isFinite(c.cpps.cppsDb)) {
+        const w = Math.max(c.duration, 1e-6);
+        dbSum += c.cpps.cppsDb * w;
+        dbWeight += w;
+      }
+      if (c.cpps.cepstrogram && c.cpps.cepstrogram.numberOfTimeFrames > 0) {
+        cepChunks.push(c.cpps.cepstrogram);
+      }
+    }
+    let mergedCep: PowerCepstrogram | null = null;
+    if (cepChunks.length > 0) {
+      const ref = cepChunks[0]!;
+      const nq = ref.numberOfQuefrencyBins;
+      const totalCols = cepChunks.reduce((s, p) => s + p.numberOfTimeFrames, 0);
+      const power = new Float64Array(nq * totalCols);
+      let maxPower = 0;
+      let colOffset = 0;
+      for (const pc of cepChunks) {
+        const cols = pc.numberOfTimeFrames;
+        const qBins = Math.min(nq, pc.numberOfQuefrencyBins);
+        if (pc.maxPower > maxPower) maxPower = pc.maxPower;
+        for (let q = 0; q < qBins; q++) {
+          power.set(
+            pc.power.subarray(q * cols, (q + 1) * cols),
+            q * totalCols + colOffset,
+          );
+        }
+        colOffset += cols;
+      }
+      mergedCep = {
+        t1: ref.t1,
+        dt: ref.dt,
+        numberOfTimeFrames: totalCols,
+        q1: ref.q1,
+        dq: ref.dq,
+        numberOfQuefrencyBins: nq,
+        maxPower,
+        power,
+      };
+    }
+    result.cpps = {
+      cppsDb: dbWeight > 0 ? dbSum / dbWeight : null,
+      cepstrogram: mergedCep,
+    };
+  }
+
+  if (chunks.some((c) => c.voiceReport !== undefined)) {
+    const weightedAvg = (
+      pickVal: (vr: VoiceReport) => number | null,
+    ): number | null => {
+      let sum = 0;
+      let wSum = 0;
+      for (const c of chunks) {
+        if (!c.voiceReport) continue;
+        const v = pickVal(c.voiceReport);
+        if (v !== null && Number.isFinite(v)) {
+          const w = Math.max(c.duration, 1e-6);
+          sum += v * w;
+          wSum += w;
+        }
+      }
+      return wSum > 0 ? sum / wSum : null;
+    };
+    const pulses: number[] = [];
+    let unvoicedSum = 0;
+    let unvoicedWeight = 0;
+    let totalBreaks = 0;
+    let breakDegSum = 0;
+    for (const c of chunks) {
+      if (!c.voiceReport) continue;
+      pulses.push(...c.voiceReport.pulses);
+      const w = Math.max(c.duration, 1e-6);
+      unvoicedSum += c.voiceReport.fractionLocallyUnvoiced * w;
+      breakDegSum += c.voiceReport.degreeOfVoiceBreaks * w;
+      unvoicedWeight += w;
+      totalBreaks += c.voiceReport.numberOfVoiceBreaks;
+    }
+    result.voiceReport = {
+      pulses,
+      meanPitchHz: weightedAvg((v) => v.meanPitchHz),
+      meanHnrDb: weightedAvg((v) => v.meanHnrDb),
+      fractionLocallyUnvoiced:
+        unvoicedWeight > 0 ? unvoicedSum / unvoicedWeight : 0,
+      numberOfVoiceBreaks: totalBreaks,
+      degreeOfVoiceBreaks: unvoicedWeight > 0 ? breakDegSum / unvoicedWeight : 0,
+      jitter: {
+        localRel: weightedAvg((v) => v.jitter.localRel),
+        localAbs: weightedAvg((v) => v.jitter.localAbs),
+        rap: weightedAvg((v) => v.jitter.rap),
+        ppq5: weightedAvg((v) => v.jitter.ppq5),
+        ddp: weightedAvg((v) => v.jitter.ddp),
+      },
+      shimmer: {
+        localRel: weightedAvg((v) => v.shimmer.localRel),
+        localDb: weightedAvg((v) => v.shimmer.localDb),
+        apq3: weightedAvg((v) => v.shimmer.apq3),
+        apq5: weightedAvg((v) => v.shimmer.apq5),
+        apq11: weightedAvg((v) => v.shimmer.apq11),
+        dda: weightedAvg((v) => v.shimmer.dda),
+      },
+    };
+  }
+
+  if (chunks.some((c) => c.spectral !== undefined)) {
+    const valid = chunks.filter(
+      (c): c is AudioChunkAnalysisResult & { spectral: SpectralAnalysis } =>
+        Boolean(c.spectral && c.spectral.ltas.values.length > 0),
+    );
+    if (valid.length > 0) {
+      const ref = valid[0]!.spectral;
+      const nBins = ref.ltas.values.length;
+      const linearSums = new Float64Array(nBins);
+      let totalW = 0;
+      let cogSum = 0;
+      let cogW = 0;
+      for (const c of valid) {
+        const w = Math.max(c.duration, 1e-6);
+        totalW += w;
+        const vals = c.spectral.ltas.values;
+        for (let i = 0; i < Math.min(nBins, vals.length); i++) {
+          linearSums[i]! += Math.pow(10, (vals[i] ?? -300) / 10) * w;
+        }
+        if (
+          c.spectral.centerOfGravityHz !== null &&
+          Number.isFinite(c.spectral.centerOfGravityHz)
+        ) {
+          cogSum += c.spectral.centerOfGravityHz * w;
+          cogW += w;
+        }
+      }
+      const values = new Array<number>(nBins);
+      for (let i = 0; i < nBins; i++) {
+        const meanE = totalW > 0 ? linearSums[i]! / totalW : 0;
+        values[i] = meanE <= 1e-30 ? -300 : 10 * Math.log10(meanE);
+      }
+      result.spectral = {
+        ltas: { f1: ref.ltas.f1, df: ref.ltas.df, values },
+        centerOfGravityHz: cogW > 0 ? cogSum / cogW : null,
+      };
+    }
   }
 
   return result;

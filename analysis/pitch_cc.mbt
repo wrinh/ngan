@@ -26,6 +26,7 @@ fn pitch_cc_core(
   voiced_unvoiced_cost~ : Double,
   periods_per_window~ : Double,
   auto_raise_candidates~ : Bool,
+  global_stats? : (Double, Double),
 ) -> @types.PitchTier {
   let empty : Array[@types.PitchFrame] = []
   let nx = samples.length()
@@ -71,17 +72,9 @@ fn pitch_cc_core(
   let nsamp_period = @math.floor_int(sample_rate / pitch_floor)
   let halfnsamp_period = nsamp_period / 2 + 1
   // Global absolute peak around the global mean (silence detection).
-  let mut gmean = 0.0
-  for i in 0..<nx {
-    gmean += samples[i]
-  }
-  gmean /= nx.to_double()
-  let mut global_peak = 0.0
-  for i in 0..<nx {
-    let v = @math.abs(samples[i] - gmean)
-    if v > global_peak {
-      global_peak = v
-    }
+  let (_gmean, global_peak) = match global_stats {
+    Some(gs) => gs
+    None => compute_global_stats(samples)
   }
   if global_peak == 0.0 {
     let frames : Array[@types.PitchFrame] = []

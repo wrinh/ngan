@@ -109,7 +109,7 @@ export interface Spectrogram {
   numberOfFrequencyBands: number;
   maxPower: number;
   /** Band-major linear power values: `index = band * numberOfTimeFrames + frame`. */
-  power: number[];
+  power: Float64Array;
 }
 
 /** Options mirroring Praat `To Spectrogram...`. */
@@ -159,6 +159,8 @@ export interface VoiceReportOptions {
   pitchCeiling?: number;
   maxPeriodFactor?: number;
   maxAmplitudeFactor?: number;
+  /** Use Praat 6.4+ `To Pitch (filtered ac)...` instead of standard AC pitch. */
+  useFilteredAc?: boolean;
 }
 
 /** Quefrency-major power cepstrogram grid (Praat `PowerCepstrogram`). */
@@ -171,7 +173,7 @@ export interface PowerCepstrogram {
   numberOfQuefrencyBins: number;
   maxPower: number;
   /** Quefrency-major linear cepstral power: `index = qBin * numberOfTimeFrames + frame`. */
-  power: number[];
+  power: Float64Array;
 }
 
 /** Result of `To PowerCepstrogram...` + `Get CPPS...`. */
@@ -204,7 +206,7 @@ export interface FilterBankMatrix {
   f1: number;
   df: number;
   numberOfFilters: number;
-  values: number[];
+  values: Float64Array;
 }
 
 /** Options mirroring Praat `To MelSpectrogram...` / `To BarkSpectrogram...`. */
@@ -337,7 +339,14 @@ export interface AcousticAnalysis {
   intensity: IntensityTier;
   pitch: PitchTier;
   formants: FormantTier;
+  harmonicity?: HarmonicityTier;
   spectrogram?: Spectrogram;
+  voiceReport?: VoiceReport;
+  cpps?: CppsAnalysis;
+  melSpectrogram?: FilterBankMatrix;
+  barkSpectrogram?: FilterBankMatrix;
+  mfcc?: MfccResult;
+  spectral?: SpectralAnalysis;
 }
 
 /** Options for `analyzeAll`. */
@@ -345,7 +354,46 @@ export interface AnalyzeAllOptions {
   intensity?: IntensityOptions;
   pitch?: PitchOptions;
   formants?: FormantOptions;
+  harmonicity?: boolean | HarmonicityOptions;
   spectrogram?: boolean | SpectrogramOptions;
+  voiceReport?: boolean | VoiceReportOptions;
+  cpps?: boolean | CppsOptions;
+  melSpectrogram?: boolean | FilterBankSpectrogramOptions;
+  barkSpectrogram?: boolean | FilterBankSpectrogramOptions;
+  mfcc?: boolean | MfccOptions;
+  spectral?: boolean | SpectralOptions;
+}
+
+/** Options for selective multi-analysis (`analyze`) with intermediate result reuse. */
+export interface MultiAnalysisOptions {
+  intensity?: boolean | IntensityOptions;
+  pitch?: boolean | PitchOptions;
+  formants?: boolean | FormantOptions;
+  harmonicity?: boolean | HarmonicityOptions;
+  spectrogram?: boolean | SpectrogramOptions;
+  voiceReport?: boolean | VoiceReportOptions;
+  cpps?: boolean | CppsOptions;
+  melSpectrogram?: boolean | FilterBankSpectrogramOptions;
+  barkSpectrogram?: boolean | FilterBankSpectrogramOptions;
+  mfcc?: boolean | MfccOptions;
+  spectral?: boolean | SpectralOptions;
+}
+
+/** Output of selective multi-analysis (`analyze`). */
+export interface MultiAnalysisResult {
+  sampleRate: number;
+  duration: number;
+  intensity?: IntensityTier;
+  pitch?: PitchTier;
+  formants?: FormantTier;
+  harmonicity?: HarmonicityTier;
+  spectrogram?: Spectrogram;
+  voiceReport?: VoiceReport;
+  cpps?: CppsAnalysis;
+  melSpectrogram?: FilterBankMatrix;
+  barkSpectrogram?: FilterBankMatrix;
+  mfcc?: MfccResult;
+  spectral?: SpectralAnalysis;
 }
 
 /** Low-latency sliding-window frame emitted during real-time streaming. */
@@ -486,6 +534,9 @@ export interface AudioChunkAnalysisResult {
   melSpectrogram?: FilterBankMatrix;
   barkSpectrogram?: FilterBankMatrix;
   mfcc?: MfccResult;
+  cpps?: CppsAnalysis;
+  voiceReport?: VoiceReport;
+  spectral?: SpectralAnalysis;
 }
 
 /** Options for overlap-save chunked / streaming long-audio analysis. */
@@ -510,6 +561,9 @@ export interface LongAudioAnalysisOptions {
   melSpectrogram?: boolean | FilterBankSpectrogramOptions;
   barkSpectrogram?: boolean | FilterBankSpectrogramOptions;
   mfcc?: boolean | MfccOptions;
+  cpps?: boolean | CppsOptions;
+  voiceReport?: boolean | VoiceReportOptions;
+  spectral?: boolean | SpectralOptions;
   onProgress?: (progress: LongAudioProgress) => void;
   onChunk?: (chunk: AudioChunkAnalysisResult, progress: LongAudioProgress) => void;
 }
@@ -528,9 +582,12 @@ export interface LongAudioAnalysisResult {
   melSpectrogram?: FilterBankMatrix;
   barkSpectrogram?: FilterBankMatrix;
   mfcc?: MfccResult;
+  cpps?: CppsAnalysis;
+  voiceReport?: VoiceReport;
+  spectral?: SpectralAnalysis;
 }
 
-/** Minimal worker-like port interface accepted by `createNganWorker`. */
+/** Minimal worker-like port interface accepted by `createNganWorker` / `createNganWorkerPool`. */
 export interface WorkerLike {
   postMessage(message: unknown, transfer?: Transferable[]): void;
   terminate?: () => void | Promise<unknown>;
@@ -540,16 +597,28 @@ export interface WorkerLike {
   off?: (event: string, listener: (arg: any) => void) => void;
 }
 
-/** Options for `createNganWorker`. */
+/** Options for `createNganWorker` and `createNganWorkerPool`. */
 export interface NganWorkerOptions extends NganInitOptions {
   /** Custom module worker script URL (defaults to bundled `./worker-entry.js`). */
   workerUrl?: string | URL;
-  /** Pre-created browser `Worker` or Node `worker_threads.Worker` instance. */
+  /** Pre-created browser `Worker` or Node `worker_threads.Worker` instance (creates a 1-worker pool). */
   worker?: WorkerLike;
+  /** Pre-created array of workers to populate the pool. */
+  workers?: WorkerLike[];
+  /**
+   * Number of worker threads in the pool.
+   * Defaults to `1` when `worker` is passed, `workers.length` when `workers` is passed,
+   * otherwise `Math.max(1, Math.min(4, hardwareConcurrency))`.
+   */
+  poolSize?: number;
 }
+
+/** Alias for `NganWorkerOptions`. */
+export type NganWorkerPoolOptions = NganWorkerOptions;
 
 /** Raw exported functions from `web/web.mbt` compiled to wasm-gc. */
 export interface NganWasmExports extends WebAssembly.Exports {
+  memory: WebAssembly.Memory;
   analyze_csv(samplesCsv: string, fs: number): string;
   alloc_samples(len: number): number;
   set_sample(index: number, value: number): void;
@@ -559,6 +628,17 @@ export interface NganWasmExports extends WebAssembly.Exports {
   get_out_sample(index: number): number;
   out_matrix_len(): number;
   get_out_matrix(index: number): number;
+  out_i32_len(): number;
+  get_out_i32(index: number): number;
+  staging_init(): number;
+  staging_byte_len(): number;
+  copy_samples_f64_from_staging(dstOffset: number, count: number): number;
+  copy_samples_f32_from_staging(dstOffset: number, count: number): number;
+  ring_push_f64_from_staging(count: number): number;
+  ring_push_f32_from_staging(count: number): number;
+  copy_out_matrix_f64_to_staging(srcOffset: number, count: number): number;
+  copy_out_samples_f64_to_staging(srcOffset: number, count: number): number;
+  copy_out_i32_to_staging(srcOffset: number, count: number): number;
   ring_reset(capacity: number): number;
   ring_push(sample: number): void;
   ring_len(): number;
@@ -566,6 +646,12 @@ export interface NganWasmExports extends WebAssembly.Exports {
   ring_total_samples(): number;
   ring_copy_recent(windowSamples: number): number;
   analyze_intensity_json(
+    fs: number,
+    minPitch: number,
+    timeStep: number,
+    subtractMean: number,
+  ): string;
+  analyze_intensity_flat_json(
     fs: number,
     minPitch: number,
     timeStep: number,
@@ -584,7 +670,34 @@ export interface NganWasmExports extends WebAssembly.Exports {
     voicedUnvoicedCost: number,
     useCc: number,
   ): string;
+  analyze_pitch_flat_json(
+    fs: number,
+    timeStep: number,
+    pitchFloor: number,
+    pitchCeiling: number,
+    maxCandidates: number,
+    voicingThreshold: number,
+    silenceThreshold: number,
+    octaveCost: number,
+    octaveJumpCost: number,
+    voicedUnvoicedCost: number,
+    useCc: number,
+  ): string;
   analyze_pitch_filtered_ac_json(
+    fs: number,
+    timeStep: number,
+    pitchFloor: number,
+    pitchCeiling: number,
+    maxCandidates: number,
+    veryAccurate: number,
+    attenuationAtTop: number,
+    voicingThreshold: number,
+    silenceThreshold: number,
+    octaveCost: number,
+    octaveJumpCost: number,
+    voicedUnvoicedCost: number,
+  ): string;
+  analyze_pitch_filtered_ac_flat_json(
     fs: number,
     timeStep: number,
     pitchFloor: number,
@@ -613,7 +726,30 @@ export interface NganWasmExports extends WebAssembly.Exports {
     refF4: number,
     refF5: number,
   ): string;
+  analyze_formants_flat_json(
+    fs: number,
+    timeStep: number,
+    maxNumFormants: number,
+    maxFormantFreq: number,
+    windowLength: number,
+    preEmphasisFrom: number,
+    track: number,
+    numTracks: number,
+    refF1: number,
+    refF2: number,
+    refF3: number,
+    refF4: number,
+    refF5: number,
+  ): string;
   analyze_harmonicity_json(
+    fs: number,
+    timeStep: number,
+    minPitch: number,
+    silenceThreshold: number,
+    periodsPerWindow: number,
+    useCc: number,
+  ): string;
+  analyze_harmonicity_flat_json(
     fs: number,
     timeStep: number,
     minPitch: number,
@@ -644,6 +780,36 @@ export interface NganWasmExports extends WebAssembly.Exports {
     maxPeriodFactor: number,
     maxAmplitudeFactor: number,
   ): string;
+  analyze_voice_report_v2_json(
+    fs: number,
+    pitchFloor: number,
+    pitchCeiling: number,
+    maxPeriodFactor: number,
+    maxAmplitudeFactor: number,
+    useFilteredAc: number,
+  ): string;
+  analyze_voice_report_flat_json(
+    fs: number,
+    pitchFloor: number,
+    pitchCeiling: number,
+    maxPeriodFactor: number,
+    maxAmplitudeFactor: number,
+    useFilteredAc: number,
+  ): string;
+  prepare_mel_and_bark(
+    fs: number,
+    windowLength: number,
+    timeStep: number,
+    melFirstFilter: number,
+    melDistance: number,
+    melMaxFreq: number,
+    barkFirstFilter: number,
+    barkDistance: number,
+    barkMaxFreq: number,
+  ): void;
+  clear_analysis_cache(): void;
+  analysis_cache_hits(): number;
+  analysis_cache_misses(): number;
   analyze_cepstrogram_cpps_meta_json(
     fs: number,
     pitchFloor: number,
@@ -673,6 +839,15 @@ export interface NganWasmExports extends WebAssembly.Exports {
     maxTimeColumns: number,
   ): string;
   analyze_mfcc_json(
+    fs: number,
+    numberOfCoefficients: number,
+    windowLength: number,
+    timeStep: number,
+    positionOfFirstFilter: number,
+    distanceBetweenFilters: number,
+    maximumFrequency: number,
+  ): string;
+  analyze_mfcc_flat_json(
     fs: number,
     numberOfCoefficients: number,
     windowLength: number,
@@ -712,6 +887,13 @@ export interface NganWasmExports extends WebAssembly.Exports {
     pitchCeiling: number,
   ): number;
   analyze_spectral_json(
+    fs: number,
+    bandwidth: number,
+    power: number,
+    fmin: number,
+    fmax: number,
+  ): string;
+  analyze_spectral_flat_json(
     fs: number,
     bandwidth: number,
     power: number,

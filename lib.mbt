@@ -78,6 +78,7 @@ pub using @textgrid {parse_textgrid, to_textgrid_string}
 
 ///|
 pub using @analysis {
+  type AnalysisContext,
   intensity,
   pitch_ac,
   pitch_cc,
@@ -91,15 +92,18 @@ pub using @analysis {
   voice_breaks,
   voice_report,
   power_cepstrogram,
+  power_cepstrogram_from_preprocessed,
   cpps,
   mel_spectrogram,
   bark_spectrogram,
+  mel_and_bark_spectrogram,
   mel_spectrogram_to_mfcc,
   mfcc,
   to_manipulation,
   resynthesize_manipulation,
   resynthesize_psola,
   formants,
+  formants_from_preprocessed,
   track_formants,
   spectrogram,
   ltas,

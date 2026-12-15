@@ -1,10 +1,15 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 ngan contributors
 
-import { mergeChunkAnalyses, streamLongAudio } from './chunked.js';
+import {
+  analyzeAudioChunkSlice,
+  mergeChunkAnalyses,
+  streamLongAudio,
+} from './chunked.js';
 import { createNgan, type NganEngine } from './index.js';
 import type {
   AudioChunkAnalysisResult,
+  AudioChunkDescriptor,
   LongAudioAnalysisOptions,
   LongAudioProgress,
   SampleArray,
@@ -29,6 +34,14 @@ type RpcRequest =
       args: unknown[];
     }
   | {
+      type: 'analyzeChunk';
+      id: number;
+      samples: SampleArray;
+      sampleRate: number;
+      descriptor: AudioChunkDescriptor;
+      options: Omit<LongAudioAnalysisOptions, 'onProgress' | 'onChunk' | 'signal'>;
+    }
+  | {
       type: 'analyzeLongAudio';
       id: number;
       samples: SampleArray;
@@ -47,6 +60,47 @@ function serializeError(err: unknown): { name: string; message: string } {
     return { name: err.name, message: err.message };
   }
   return { name: 'Error', message: String(err) };
+}
+
+/**
+ * Collect unique transferable `ArrayBuffer`s backing any TypedArrays inside a
+ * worker response payload so large matrices (`Spectrogram.power`,
+ * `FilterBankMatrix.values`, `PowerCepstrogram.power`, PSOLA audio) transfer
+ * zero-copy from Worker to Main Thread.
+ */
+function collectTransferables(value: unknown): Transferable[] {
+  const seen = new Set<ArrayBuffer>();
+  const out: Transferable[] = [];
+  const visit = (v: unknown) => {
+    if (!v || typeof v !== 'object') return;
+    if (ArrayBuffer.isView(v)) {
+      const buf = v.buffer;
+      if (buf instanceof ArrayBuffer && !seen.has(buf)) {
+        seen.add(buf);
+        out.push(buf);
+      }
+      return;
+    }
+    if (v instanceof ArrayBuffer) {
+      if (!seen.has(v)) {
+        seen.add(v);
+        out.push(v);
+      }
+      return;
+    }
+    if (Array.isArray(v)) {
+      for (let i = 0; i < v.length; i++) {
+        const item = v[i];
+        if (item && typeof item === 'object') visit(item);
+      }
+      return;
+    }
+    for (const val of Object.values(v as Record<string, unknown>)) {
+      if (val && typeof val === 'object') visit(val);
+    }
+  };
+  visit(value);
+  return out;
 }
 
 async function resolvePort(): Promise<WorkerPort> {
@@ -152,13 +206,29 @@ export async function startNganWorkerHost(): Promise<void> {
           throw new Error(`Unknown NganEngine method: ${msg.method}`);
         }
         const result = fn.apply(engine, msg.args);
-        if (result instanceof Float64Array) {
-          port.postMessage({ type: 'result', id: msg.id, result }, [
-            result.buffer,
-          ]);
-        } else {
-          port.postMessage({ type: 'result', id: msg.id, result });
-        }
+        const transfer = collectTransferables(result);
+        port.postMessage({ type: 'result', id: msg.id, result }, transfer);
+      } catch (err) {
+        port.postMessage({
+          type: 'error',
+          id: msg.id,
+          error: serializeError(err),
+        });
+      }
+      return;
+    }
+
+    if (msg.type === 'analyzeChunk') {
+      try {
+        const result = analyzeAudioChunkSlice(
+          engine,
+          msg.samples,
+          msg.sampleRate,
+          msg.descriptor,
+          msg.options,
+        );
+        const transfer = collectTransferables(result);
+        port.postMessage({ type: 'result', id: msg.id, result }, transfer);
       } catch (err) {
         port.postMessage({
           type: 'error',

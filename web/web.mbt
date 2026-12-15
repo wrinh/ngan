@@ -7,8 +7,12 @@
 ///|
 priv struct WasmState {
   mut samples : FixedArray[Double]
+  mut cache : @ngan.AnalysisContext?
   mut out_samples : FixedArray[Double]
   mut out_matrix : FixedArray[Double]
+  mut out_i32 : FixedArray[Int32]
+  mut staging_ptr : Int32
+  mut staging_bytes : Int32
   mut ring : FixedArray[Double]
   mut ring_head : Int32
   mut ring_count : Int32
@@ -18,12 +22,54 @@ priv struct WasmState {
 ///|
 let state : WasmState = {
   samples: FixedArray::make(0, 0.0),
+  cache: None,
   out_samples: FixedArray::make(0, 0.0),
   out_matrix: FixedArray::make(0, 0.0),
+  out_i32: FixedArray::make(0, 0),
+  staging_ptr: -1,
+  staging_bytes: 0,
   ring: FixedArray::make(0, 0.0),
   ring_head: 0,
   ring_count: 0,
   ring_total: 0,
+}
+
+///|
+let nan_val : Double = 0.0 / 0.0
+
+///|
+fn get_context(fs : Double) -> @ngan.AnalysisContext {
+  match state.cache {
+    Some(ctx) => if ctx.sample_rate() == fs { return ctx }
+    None => ()
+  }
+  let ctx = @ngan.AnalysisContext::new(state.samples, sample_rate=fs)
+  state.cache = Some(ctx)
+  ctx
+}
+
+///|
+/// Clear any cached intermediate results held for the active sample buffer.
+pub fn clear_analysis_cache() -> Unit {
+  state.cache = None
+}
+
+///|
+/// Return the number of cached intermediate hits on the active sample buffer.
+pub fn analysis_cache_hits() -> Int32 {
+  match state.cache {
+    Some(ctx) => ctx.cache_hits()
+    None => 0
+  }
+}
+
+///|
+/// Return the number of cached intermediate misses on the active sample buffer.
+pub fn analysis_cache_misses() -> Int32 {
+  match state.cache {
+    Some(ctx) => ctx.cache_misses()
+    None => 0
+  }
 }
 
 ///|
@@ -100,6 +146,7 @@ fn write_formant_frames_json(
 pub fn alloc_samples(len : Int32) -> Int32 {
   let n = if len > 0 { len } else { 0 }
   state.samples = FixedArray::make(n, 0.0)
+  state.cache = None
   state.samples.length()
 }
 
@@ -108,6 +155,9 @@ pub fn alloc_samples(len : Int32) -> Int32 {
 pub fn set_sample(index : Int32, value : Double) -> Unit {
   if index >= 0 && index < state.samples.length() {
     state.samples[index] = value
+    if state.cache is Some(_) {
+      state.cache = None
+    }
   }
 }
 
@@ -157,6 +207,242 @@ pub fn get_out_matrix(index : Int32) -> Double {
   } else {
     0.0
   }
+}
+
+///|
+/// Return the length of the active integer readout buffer (`state.out_i32`).
+pub fn out_i32_len() -> Int32 {
+  state.out_i32.length()
+}
+
+///|
+/// Read a single integer value from `state.out_i32` at `index`.
+pub fn get_out_i32(index : Int32) -> Int32 {
+  if index >= 0 && index < state.out_i32.length() {
+    state.out_i32[index]
+  } else {
+    0
+  }
+}
+
+///|
+/// Lazily allocate a dedicated 256 KB linear-memory staging buffer above
+/// page 0 via `memory.grow(4)` and return its byte offset (or `-1` if linear
+/// memory is unavailable).
+pub fn staging_init() -> Int32 {
+  if state.staging_ptr >= 0 {
+    return state.staging_ptr
+  }
+  let pages = 4
+  let prev = mem_grow_pages(pages)
+  if prev < 0 {
+    return -1
+  }
+  state.staging_ptr = prev * 65536
+  state.staging_bytes = pages * 65536
+  state.staging_ptr
+}
+
+///|
+/// Return the capacity (in bytes) of the allocated linear-memory staging buffer.
+pub fn staging_byte_len() -> Int32 {
+  state.staging_bytes
+}
+
+///|
+/// Copy `count` little-endian `f64` samples from the linear-memory staging
+/// buffer into `state.samples[dst_offset..]` in a single WASM loop.
+pub fn copy_samples_f64_from_staging(
+  dst_offset : Int32,
+  count : Int32,
+) -> Int32 {
+  if state.staging_ptr < 0 || count <= 0 || dst_offset < 0 {
+    return 0
+  }
+  let max_stage = state.staging_bytes / 8
+  let avail = state.samples.length() - dst_offset
+  if avail <= 0 {
+    return 0
+  }
+  let mut n = count
+  if n > max_stage {
+    n = max_stage
+  }
+  if n > avail {
+    n = avail
+  }
+  let base = state.staging_ptr
+  for i in 0..<n {
+    state.samples[dst_offset + i] = mem_load_f64(base + i * 8)
+  }
+  state.cache = None
+  n
+}
+
+///|
+/// Copy and promote `count` little-endian `f32` samples from the linear-memory
+/// staging buffer into `state.samples[dst_offset..]` in a single WASM loop.
+pub fn copy_samples_f32_from_staging(
+  dst_offset : Int32,
+  count : Int32,
+) -> Int32 {
+  if state.staging_ptr < 0 || count <= 0 || dst_offset < 0 {
+    return 0
+  }
+  let max_stage = state.staging_bytes / 4
+  let avail = state.samples.length() - dst_offset
+  if avail <= 0 {
+    return 0
+  }
+  let mut n = count
+  if n > max_stage {
+    n = max_stage
+  }
+  if n > avail {
+    n = avail
+  }
+  let base = state.staging_ptr
+  for i in 0..<n {
+    state.samples[dst_offset + i] = mem_load_f32(base + i * 4)
+  }
+  state.cache = None
+  n
+}
+
+///|
+/// Push `count` `f64` samples from the linear-memory staging buffer into the
+/// streaming ring buffer in a single WASM call.
+pub fn ring_push_f64_from_staging(count : Int32) -> Int32 {
+  let cap = state.ring.length()
+  if state.staging_ptr < 0 || cap <= 0 || count <= 0 {
+    return 0
+  }
+  let max_stage = state.staging_bytes / 8
+  let n = if count < max_stage { count } else { max_stage }
+  let base = state.staging_ptr
+  let mut head = state.ring_head
+  for i in 0..<n {
+    state.ring[head] = mem_load_f64(base + i * 8)
+    head += 1
+    if head == cap {
+      head = 0
+    }
+  }
+  state.ring_head = head
+  let next_count = state.ring_count + n
+  state.ring_count = if next_count < cap { next_count } else { cap }
+  state.ring_total += n
+  n
+}
+
+///|
+/// Push `count` `f32` samples from the linear-memory staging buffer into the
+/// streaming ring buffer in a single WASM call.
+pub fn ring_push_f32_from_staging(count : Int32) -> Int32 {
+  let cap = state.ring.length()
+  if state.staging_ptr < 0 || cap <= 0 || count <= 0 {
+    return 0
+  }
+  let max_stage = state.staging_bytes / 4
+  let n = if count < max_stage { count } else { max_stage }
+  let base = state.staging_ptr
+  let mut head = state.ring_head
+  for i in 0..<n {
+    state.ring[head] = mem_load_f32(base + i * 4)
+    head += 1
+    if head == cap {
+      head = 0
+    }
+  }
+  state.ring_head = head
+  let next_count = state.ring_count + n
+  state.ring_count = if next_count < cap { next_count } else { cap }
+  state.ring_total += n
+  n
+}
+
+///|
+/// Copy `count` doubles from `state.out_matrix[src_offset..]` into the
+/// linear-memory staging buffer in a single WASM call.
+pub fn copy_out_matrix_f64_to_staging(
+  src_offset : Int32,
+  count : Int32,
+) -> Int32 {
+  if state.staging_ptr < 0 || count <= 0 || src_offset < 0 {
+    return 0
+  }
+  let max_stage = state.staging_bytes / 8
+  let avail = state.out_matrix.length() - src_offset
+  if avail <= 0 {
+    return 0
+  }
+  let mut n = count
+  if n > max_stage {
+    n = max_stage
+  }
+  if n > avail {
+    n = avail
+  }
+  let base = state.staging_ptr
+  for i in 0..<n {
+    mem_store_f64(base + i * 8, state.out_matrix[src_offset + i])
+  }
+  n
+}
+
+///|
+/// Copy `count` doubles from `state.out_samples[src_offset..]` into the
+/// linear-memory staging buffer in a single WASM call.
+pub fn copy_out_samples_f64_to_staging(
+  src_offset : Int32,
+  count : Int32,
+) -> Int32 {
+  if state.staging_ptr < 0 || count <= 0 || src_offset < 0 {
+    return 0
+  }
+  let max_stage = state.staging_bytes / 8
+  let avail = state.out_samples.length() - src_offset
+  if avail <= 0 {
+    return 0
+  }
+  let mut n = count
+  if n > max_stage {
+    n = max_stage
+  }
+  if n > avail {
+    n = avail
+  }
+  let base = state.staging_ptr
+  for i in 0..<n {
+    mem_store_f64(base + i * 8, state.out_samples[src_offset + i])
+  }
+  n
+}
+
+///|
+/// Copy `count` `Int32` values from `state.out_i32[src_offset..]` into the
+/// linear-memory staging buffer in a single WASM call.
+pub fn copy_out_i32_to_staging(src_offset : Int32, count : Int32) -> Int32 {
+  if state.staging_ptr < 0 || count <= 0 || src_offset < 0 {
+    return 0
+  }
+  let max_stage = state.staging_bytes / 4
+  let avail = state.out_i32.length() - src_offset
+  if avail <= 0 {
+    return 0
+  }
+  let mut n = count
+  if n > max_stage {
+    n = max_stage
+  }
+  if n > avail {
+    n = avail
+  }
+  let base = state.staging_ptr
+  for i in 0..<n {
+    mem_store_i32(base + i * 4, state.out_i32[src_offset + i])
+  }
+  n
 }
 
 ///|
@@ -211,6 +497,7 @@ pub fn ring_copy_recent(window_samples : Int32) -> Int32 {
   let cap = state.ring.length()
   if avail <= 0 || cap <= 0 || window_samples <= 0 {
     state.samples = FixedArray::make(0, 0.0)
+    state.cache = None
     return 0
   }
   let n = if window_samples < avail { window_samples } else { avail }
@@ -220,6 +507,7 @@ pub fn ring_copy_recent(window_samples : Int32) -> Int32 {
     out[i] = state.ring[(start + i) % cap]
   }
   state.samples = out
+  state.cache = None
   n
 }
 
@@ -231,9 +519,7 @@ pub fn analyze_intensity_json(
   time_step : Double,
   subtract_mean : Int32,
 ) -> String {
-  let it = @ngan.intensity(
-    state.samples,
-    sample_rate=fs,
+  let it = get_context(fs).intensity(
     min_pitch~,
     time_step~,
     subtract_mean=subtract_mean != 0,
@@ -281,10 +567,9 @@ pub fn analyze_pitch_json(
   voiced_unvoiced_cost : Double,
   use_cc : Int32,
 ) -> String {
+  let ctx = get_context(fs)
   let pt = if use_cc == 1 {
-    @ngan.pitch_cc(
-      state.samples,
-      sample_rate=fs,
+    ctx.pitch_cc(
       time_step~,
       pitch_floor~,
       pitch_ceiling~,
@@ -296,9 +581,7 @@ pub fn analyze_pitch_json(
       voiced_unvoiced_cost~,
     )
   } else if use_cc == 2 {
-    @ngan.pitch_filtered_ac(
-      state.samples,
-      sample_rate=fs,
+    ctx.pitch_filtered_ac(
       time_step~,
       pitch_floor~,
       pitch_ceiling~,
@@ -310,9 +593,7 @@ pub fn analyze_pitch_json(
       voiced_unvoiced_cost~,
     )
   } else {
-    @ngan.pitch_ac(
-      state.samples,
-      sample_rate=fs,
+    ctx.pitch_ac(
       time_step~,
       pitch_floor~,
       pitch_ceiling~,
@@ -344,9 +625,7 @@ pub fn analyze_pitch_filtered_ac_json(
   octave_jump_cost : Double,
   voiced_unvoiced_cost : Double,
 ) -> String {
-  let pt = @ngan.pitch_filtered_ac(
-    state.samples,
-    sample_rate=fs,
+  let pt = get_context(fs).pitch_filtered_ac(
     time_step~,
     pitch_floor~,
     pitch_ceiling~,
@@ -380,9 +659,7 @@ pub fn analyze_formants_json(
   ref_f4 : Double,
   ref_f5 : Double,
 ) -> String {
-  let raw = @ngan.formants(
-    state.samples,
-    sample_rate=fs,
+  let raw = get_context(fs).formants(
     time_step~,
     max_num_formants~,
     max_formant_freq~,
@@ -419,19 +696,16 @@ pub fn analyze_harmonicity_json(
   periods_per_window : Double,
   use_cc : Int32,
 ) -> String {
+  let ctx = get_context(fs)
   let ht = if use_cc != 0 {
-    @ngan.harmonicity_cc(
-      state.samples,
-      sample_rate=fs,
+    ctx.harmonicity_cc(
       time_step~,
       min_pitch~,
       silence_threshold~,
       periods_per_window~,
     )
   } else {
-    @ngan.harmonicity_ac(
-      state.samples,
-      sample_rate=fs,
+    ctx.harmonicity_ac(
       time_step~,
       min_pitch~,
       silence_threshold~,
@@ -467,9 +741,7 @@ fn compute_spectrogram_output(
   frequency_step : Double,
   max_time_columns : Int32,
 ) -> (Double, Double, Int32, Double, Double, Int32, Double, FixedArray[Double]) {
-  let sg = @ngan.spectrogram(
-    state.samples,
-    sample_rate=fs,
+  let sg = get_context(fs).spectrogram(
     window_length~,
     maximum_frequency~,
     time_step~,
@@ -586,23 +858,22 @@ pub fn analyze_spectrogram_json(
 }
 
 ///|
-/// Run Praat voice quality perturbation analysis (pulses, HNR, unvoiced
-/// fraction, voice breaks, jitter, shimmer) on the active sample buffer and
-/// return JSON.
-pub fn analyze_voice_report_json(
+/// Run Praat voice quality perturbation analysis with optional filtered-AC
+/// pitch tracking, reusing cached pitch/HNR/pulse tiers when available.
+pub fn analyze_voice_report_v2_json(
   fs : Double,
   pitch_floor : Double,
   pitch_ceiling : Double,
   max_period_factor : Double,
   max_amplitude_factor : Double,
+  use_filtered_ac : Int32,
 ) -> String {
-  let vr = @ngan.voice_report(
-    state.samples,
-    sample_rate=fs,
+  let vr = get_context(fs).voice_report(
     pitch_floor~,
     pitch_ceiling~,
     max_period_factor~,
     max_amplitude_factor~,
+    use_filtered_ac=use_filtered_ac != 0,
   )
   let sb = StringBuilder()
   sb <+ "{\"pulses\": ["
@@ -627,6 +898,22 @@ pub fn analyze_voice_report_json(
 }
 
 ///|
+/// Run Praat voice quality perturbation analysis (pulses, HNR, unvoiced
+/// fraction, voice breaks, jitter, shimmer) on the active sample buffer and
+/// return JSON.
+pub fn analyze_voice_report_json(
+  fs : Double,
+  pitch_floor : Double,
+  pitch_ceiling : Double,
+  max_period_factor : Double,
+  max_amplitude_factor : Double,
+) -> String {
+  analyze_voice_report_v2_json(
+    fs, pitch_floor, pitch_ceiling, max_period_factor, max_amplitude_factor, 0,
+  )
+}
+
+///|
 /// Run Praat `To PowerCepstrogram...` and `Get CPPS...` on the active sample
 /// buffer, storing the optional cepstrogram power matrix in `state.out_matrix`
 /// and returning metadata JSON without serializing the float grid to JSON.
@@ -644,9 +931,7 @@ pub fn analyze_cepstrogram_cpps_meta_json(
   include_cepstrogram : Int32,
   max_time_columns : Int32,
 ) -> String {
-  let pc = @ngan.power_cepstrogram(
-    state.samples,
-    sample_rate=fs,
+  let pc = get_context(fs).power_cepstrogram(
     pitch_floor~,
     time_step~,
     maximum_frequency~,
@@ -735,9 +1020,7 @@ pub fn analyze_cepstrogram_cpps_json(
   include_cepstrogram : Int32,
   max_time_columns : Int32,
 ) -> String {
-  let pc = @ngan.power_cepstrogram(
-    state.samples,
-    sample_rate=fs,
+  let pc = get_context(fs).power_cepstrogram(
     pitch_floor~,
     time_step~,
     maximum_frequency~,
@@ -812,9 +1095,7 @@ pub fn analyze_mfcc_json(
   distance_between_filters : Double,
   maximum_frequency : Double,
 ) -> String {
-  let m = @ngan.mfcc(
-    state.samples,
-    sample_rate=fs,
+  let m = get_context(fs).mfcc(
     number_of_coefficients~,
     window_length~,
     time_step~,
@@ -844,6 +1125,35 @@ pub fn analyze_mfcc_json(
 }
 
 ///|
+/// Precompute and cache both Mel and Bark filterbank spectrograms in a single
+/// STFT pass when both are requested with matching `window_length` and
+/// `time_step`.
+pub fn prepare_mel_and_bark(
+  fs : Double,
+  window_length : Double,
+  time_step : Double,
+  mel_first_filter : Double,
+  mel_distance : Double,
+  mel_max_freq : Double,
+  bark_first_filter : Double,
+  bark_distance : Double,
+  bark_max_freq : Double,
+) -> Unit {
+  ignore(
+    get_context(fs).mel_and_bark_spectrogram(
+      window_length~,
+      time_step~,
+      mel_first_filter~,
+      mel_distance~,
+      mel_max_freq~,
+      bark_first_filter~,
+      bark_distance~,
+      bark_max_freq~,
+    ),
+  )
+}
+
+///|
 /// Run Praat `To MelSpectrogram...` (`use_bark == 0`) or
 /// `To BarkSpectrogram...` (`use_bark != 0`) on the active sample buffer,
 /// storing the matrix values in `state.out_matrix` and returning metadata JSON.
@@ -857,10 +1167,9 @@ pub fn analyze_filterbank_spectrogram_meta_json(
   maximum_frequency : Double,
   max_time_columns : Int32,
 ) -> String {
+  let ctx = get_context(fs)
   let fb = if use_bark != 0 {
-    @ngan.bark_spectrogram(
-      state.samples,
-      sample_rate=fs,
+    ctx.bark_spectrogram(
       window_length~,
       time_step~,
       position_of_first_filter~,
@@ -868,9 +1177,7 @@ pub fn analyze_filterbank_spectrogram_meta_json(
       maximum_frequency~,
     )
   } else {
-    @ngan.mel_spectrogram(
-      state.samples,
-      sample_rate=fs,
+    ctx.mel_spectrogram(
       window_length~,
       time_step~,
       position_of_first_filter~,
@@ -940,10 +1247,9 @@ pub fn analyze_filterbank_spectrogram_json(
   maximum_frequency : Double,
   max_time_columns : Int32,
 ) -> String {
+  let ctx = get_context(fs)
   let fb = if use_bark != 0 {
-    @ngan.bark_spectrogram(
-      state.samples,
-      sample_rate=fs,
+    ctx.bark_spectrogram(
       window_length~,
       time_step~,
       position_of_first_filter~,
@@ -951,9 +1257,7 @@ pub fn analyze_filterbank_spectrogram_json(
       maximum_frequency~,
     )
   } else {
-    @ngan.mel_spectrogram(
-      state.samples,
-      sample_rate=fs,
+    ctx.mel_spectrogram(
       window_length~,
       time_step~,
       position_of_first_filter~,
@@ -1059,9 +1363,7 @@ pub fn manipulate_psola(
   for pair in d_pairs {
     duration_points.push({ time: pair.0, relative_duration: pair.1, })
   }
-  state.out_samples = @ngan.resynthesize_psola(
-    state.samples,
-    sample_rate=fs,
+  state.out_samples = get_context(fs).resynthesize_psola(
     pitch_points=pitch_points[:],
     duration_points=duration_points[:],
     pitch_scale~,
@@ -1083,14 +1385,9 @@ pub fn analyze_spectral_json(
   fmin : Double,
   fmax : Double,
 ) -> String {
-  let ltas_res = @ngan.ltas(state.samples, sample_rate=fs, bandwidth~)
-  let cog = @ngan.center_of_gravity(
-    state.samples,
-    sample_rate=fs,
-    power~,
-    fmin~,
-    fmax~,
-  )
+  let ctx = get_context(fs)
+  let ltas_res = ctx.ltas(bandwidth~)
+  let cog = ctx.center_of_gravity(power~, fmin~, fmax~)
   let sb = StringBuilder()
   sb <+
     "{\"ltas\": {\"f1\": \{fmt_num(ltas_res.f1)}, \"df\": \{fmt_num(ltas_res.df)}, \"values\": ["
@@ -1124,10 +1421,9 @@ pub fn analyze_textgrid_json(
     None
   }
   try {
-    let segs = @ngan.analyze_textgrid_segments(
-      state.samples,
-      sample_rate=fs,
-      textgrid_src,
+    let tg = @ngan.parse_textgrid(textgrid_src)
+    let segs = get_context(fs).analyze_segments(
+      tg,
       tier_name?=tier_opt,
       min_pitch~,
       pitch_floor~,
@@ -1201,19 +1497,10 @@ pub fn ring_analyze_frame_json(
     sum_sq += x * x
   }
   let rms = (sum_sq / n.to_double()).sqrt()
-  let it = @ngan.intensity(state.samples, sample_rate=fs, min_pitch~)
-  let pt = @ngan.pitch_ac(
-    state.samples,
-    sample_rate=fs,
-    pitch_floor~,
-    pitch_ceiling~,
-  )
-  let ft = @ngan.formants(
-    state.samples,
-    sample_rate=fs,
-    max_num_formants~,
-    max_formant_freq~,
-  )
+  let ctx = get_context(fs)
+  let it = ctx.intensity(min_pitch~)
+  let pt = ctx.pitch_ac(pitch_floor~, pitch_ceiling~)
+  let ft = ctx.formants(max_num_formants~, max_formant_freq~)
   let center_time = ((state.ring_total - n).to_double() + 0.5 * n.to_double()) /
     fs
   let window_duration = n.to_double() / fs
@@ -1353,4 +1640,314 @@ pub fn analyze_csv(samples_csv : String, fs : Double) -> String {
   }
   sb <+ "]}}\n"
   sb.to_string()
+}
+
+///|
+/// Zero-JSON flat readout for `To Intensity...`: stores `it.values` directly in
+/// `state.out_matrix` and returns compact metadata JSON.
+pub fn analyze_intensity_flat_json(
+  fs : Double,
+  min_pitch : Double,
+  time_step : Double,
+  subtract_mean : Int32,
+) -> String {
+  let it = get_context(fs).intensity(
+    min_pitch~,
+    time_step~,
+    subtract_mean=subtract_mean != 0,
+  )
+  state.out_matrix = it.values
+  "{\"t1\": \{fmt_num(it.t1)}, \"dt\": \{fmt_num(it.dt)}, \"len\": \{it.values.length()}}"
+}
+
+///|
+fn pack_pitch_tier_flat(pt : @ngan.PitchTier) -> String {
+  let n = pt.frames.length()
+  let buf = FixedArray::make(n * 2, nan_val)
+  for i, fr in pt.frames {
+    let base = i * 2
+    buf[base] = match fr.frequency {
+      Some(f) => f
+      None => nan_val
+    }
+    buf[base + 1] = fr.strength
+  }
+  state.out_matrix = buf
+  "{\"t1\": \{fmt_num(pt.t1)}, \"dt\": \{fmt_num(pt.dt)}, \"n\": \{n}}"
+}
+
+///|
+/// Zero-JSON flat readout for `To Pitch (ac/cc/filtered_ac)...`: stores
+/// interleaved `[freq_or_NaN, strength]` pairs in `state.out_matrix`.
+pub fn analyze_pitch_flat_json(
+  fs : Double,
+  time_step : Double,
+  pitch_floor : Double,
+  pitch_ceiling : Double,
+  max_candidates : Int32,
+  voicing_threshold : Double,
+  silence_threshold : Double,
+  octave_cost : Double,
+  octave_jump_cost : Double,
+  voiced_unvoiced_cost : Double,
+  use_cc : Int32,
+) -> String {
+  let ctx = get_context(fs)
+  let pt = if use_cc == 1 {
+    ctx.pitch_cc(
+      time_step~,
+      pitch_floor~,
+      pitch_ceiling~,
+      max_candidates~,
+      voicing_threshold~,
+      silence_threshold~,
+      octave_cost~,
+      octave_jump_cost~,
+      voiced_unvoiced_cost~,
+    )
+  } else if use_cc == 2 {
+    ctx.pitch_filtered_ac(
+      time_step~,
+      pitch_floor~,
+      pitch_ceiling~,
+      max_candidates~,
+      voicing_threshold~,
+      silence_threshold~,
+      octave_cost~,
+      octave_jump_cost~,
+      voiced_unvoiced_cost~,
+    )
+  } else {
+    ctx.pitch_ac(
+      time_step~,
+      pitch_floor~,
+      pitch_ceiling~,
+      max_candidates~,
+      voicing_threshold~,
+      silence_threshold~,
+      octave_cost~,
+      octave_jump_cost~,
+      voiced_unvoiced_cost~,
+    )
+  }
+  pack_pitch_tier_flat(pt)
+}
+
+///|
+/// Zero-JSON flat readout for Praat 6.4+ `To Pitch (filtered ac)...`.
+pub fn analyze_pitch_filtered_ac_flat_json(
+  fs : Double,
+  time_step : Double,
+  pitch_floor : Double,
+  pitch_ceiling : Double,
+  max_candidates : Int32,
+  very_accurate : Int32,
+  attenuation_at_top : Double,
+  voicing_threshold : Double,
+  silence_threshold : Double,
+  octave_cost : Double,
+  octave_jump_cost : Double,
+  voiced_unvoiced_cost : Double,
+) -> String {
+  let pt = get_context(fs).pitch_filtered_ac(
+    time_step~,
+    pitch_floor~,
+    pitch_ceiling~,
+    max_candidates~,
+    very_accurate=very_accurate != 0,
+    attenuation_at_top~,
+    voicing_threshold~,
+    silence_threshold~,
+    octave_cost~,
+    octave_jump_cost~,
+    voiced_unvoiced_cost~,
+  )
+  pack_pitch_tier_flat(pt)
+}
+
+///|
+/// Zero-JSON flat readout for `To Formant (burg)...` (+ optional tracking):
+/// stores per-frame formant counts in `state.out_i32` and flattened
+/// `[frequency, bandwidth]` pairs in `state.out_matrix`.
+pub fn analyze_formants_flat_json(
+  fs : Double,
+  time_step : Double,
+  max_num_formants : Int32,
+  max_formant_freq : Double,
+  window_length : Double,
+  pre_emphasis_from : Double,
+  track : Int32,
+  num_tracks : Int32,
+  ref_f1 : Double,
+  ref_f2 : Double,
+  ref_f3 : Double,
+  ref_f4 : Double,
+  ref_f5 : Double,
+) -> String {
+  let raw = get_context(fs).formants(
+    time_step~,
+    max_num_formants~,
+    max_formant_freq~,
+    window_length~,
+    pre_emphasis_from~,
+  )
+  let ft = if track != 0 {
+    @ngan.track_formants(
+      raw,
+      num_tracks~,
+      ref_f1~,
+      ref_f2~,
+      ref_f3~,
+      ref_f4~,
+      ref_f5~,
+    )
+  } else {
+    raw
+  }
+  let n = ft.frames.length()
+  let counts = FixedArray::make(n, 0)
+  let mut total_peaks = 0
+  for i, frame in ft.frames {
+    let k = frame.formants.length()
+    counts[i] = k
+    total_peaks += k
+  }
+  let buf = FixedArray::make(total_peaks * 2, 0.0)
+  let mut off = 0
+  for frame in ft.frames {
+    for v in frame.formants {
+      buf[off] = v.frequency
+      buf[off + 1] = v.bandwidth
+      off += 2
+    }
+  }
+  state.out_i32 = counts
+  state.out_matrix = buf
+  "{\"t1\": \{fmt_num(ft.t1)}, \"dt\": \{fmt_num(ft.dt)}, \"n\": \{n}, \"totalPeaks\": \{total_peaks}}"
+}
+
+///|
+/// Zero-JSON flat readout for `To Harmonicity (ac/cc)...`: stores dB values
+/// (`NaN` for unvoiced/undefined) in `state.out_matrix`.
+pub fn analyze_harmonicity_flat_json(
+  fs : Double,
+  time_step : Double,
+  min_pitch : Double,
+  silence_threshold : Double,
+  periods_per_window : Double,
+  use_cc : Int32,
+) -> String {
+  let ctx = get_context(fs)
+  let ht = if use_cc != 0 {
+    ctx.harmonicity_cc(
+      time_step~,
+      min_pitch~,
+      silence_threshold~,
+      periods_per_window~,
+    )
+  } else {
+    ctx.harmonicity_ac(
+      time_step~,
+      min_pitch~,
+      silence_threshold~,
+      periods_per_window~,
+    )
+  }
+  let n = ht.values.length()
+  let buf = FixedArray::make(n, nan_val)
+  for i, v in ht.values {
+    match v {
+      Some(x) => if x > -200.0 && !x.is_nan() && !x.is_inf() { buf[i] = x }
+      None => ()
+    }
+  }
+  state.out_matrix = buf
+  "{\"t1\": \{fmt_num(ht.t1)}, \"dt\": \{fmt_num(ht.dt)}, \"len\": \{n}}"
+}
+
+///|
+/// Zero-JSON flat readout for `To MFCC...`: stores `[c0, c1, ..., c_nc]` per
+/// frame in `state.out_matrix` (total length `n * (1 + nc)`).
+pub fn analyze_mfcc_flat_json(
+  fs : Double,
+  number_of_coefficients : Int32,
+  window_length : Double,
+  time_step : Double,
+  position_of_first_filter : Double,
+  distance_between_filters : Double,
+  maximum_frequency : Double,
+) -> String {
+  let m = get_context(fs).mfcc(
+    number_of_coefficients~,
+    window_length~,
+    time_step~,
+    position_of_first_filter~,
+    distance_between_filters~,
+    maximum_frequency~,
+  )
+  let n = m.frames.length()
+  let nc = if n > 0 { m.frames[0].coeffs.length() } else { 0 }
+  let stride = 1 + nc
+  let buf = FixedArray::make(n * stride, 0.0)
+  for i, fr in m.frames {
+    let base = i * stride
+    buf[base] = fr.c0
+    for j in 0..<nc {
+      buf[base + 1 + j] = fr.coeffs[j]
+    }
+  }
+  state.out_matrix = buf
+  "{\"t1\": \{fmt_num(m.t1)}, \"dt\": \{fmt_num(m.dt)}, \"fminMel\": \{fmt_num(m.fmin_mel)}, \"fmaxMel\": \{fmt_num(m.fmax_mel)}, \"n\": \{n}, \"nc\": \{nc}}"
+}
+
+///|
+/// Zero-JSON flat readout for Voice Report: stores `vr.pulses` directly in
+/// `state.out_matrix` and returns only scalar metrics as compact JSON.
+pub fn analyze_voice_report_flat_json(
+  fs : Double,
+  pitch_floor : Double,
+  pitch_ceiling : Double,
+  max_period_factor : Double,
+  max_amplitude_factor : Double,
+  use_filtered_ac : Int32,
+) -> String {
+  let vr = get_context(fs).voice_report(
+    pitch_floor~,
+    pitch_ceiling~,
+    max_period_factor~,
+    max_amplitude_factor~,
+    use_filtered_ac=use_filtered_ac != 0,
+  )
+  state.out_matrix = vr.pulses
+  let sb = StringBuilder()
+  sb <+ "{\"numPulses\": \{vr.pulses.length()}"
+  sb <+ ", \"meanPitchHz\": \{fmt_opt_double(vr.mean_pitch_hz)}"
+  sb <+ ", \"meanHnrDb\": \{fmt_opt_double(vr.mean_hnr_db)}"
+  sb <+
+    ", \"fractionLocallyUnvoiced\": \{fmt_num(vr.fraction_locally_unvoiced)}"
+  sb <+ ", \"numberOfVoiceBreaks\": \{vr.number_of_voice_breaks}"
+  sb <+ ", \"degreeOfVoiceBreaks\": \{fmt_num(vr.degree_of_voice_breaks)}"
+  sb <+
+    ", \"jitter\": {\"localRel\": \{fmt_opt_double(vr.jitter.local_rel)}, \"localAbs\": \{fmt_opt_double(vr.jitter.local_abs)}, \"rap\": \{fmt_opt_double(vr.jitter.rap)}, \"ppq5\": \{fmt_opt_double(vr.jitter.ppq5)}, \"ddp\": \{fmt_opt_double(vr.jitter.ddp)}}"
+  sb <+
+    ", \"shimmer\": {\"localRel\": \{fmt_opt_double(vr.shimmer.local_rel)}, \"localDb\": \{fmt_opt_double(vr.shimmer.local_db)}, \"apq3\": \{fmt_opt_double(vr.shimmer.apq3)}, \"apq5\": \{fmt_opt_double(vr.shimmer.apq5)}, \"apq11\": \{fmt_opt_double(vr.shimmer.apq11)}, \"dda\": \{fmt_opt_double(vr.shimmer.dda)}}"
+  sb <+ "}"
+  sb.to_string()
+}
+
+///|
+/// Zero-JSON flat readout for `To Ltas...` + `Get centre of gravity...`:
+/// stores `ltas_res.values` directly in `state.out_matrix`.
+pub fn analyze_spectral_flat_json(
+  fs : Double,
+  bandwidth : Double,
+  power : Double,
+  fmin : Double,
+  fmax : Double,
+) -> String {
+  let ctx = get_context(fs)
+  let ltas_res = ctx.ltas(bandwidth~)
+  let cog = ctx.center_of_gravity(power~, fmin~, fmax~)
+  state.out_matrix = ltas_res.values
+  "{\"f1\": \{fmt_num(ltas_res.f1)}, \"df\": \{fmt_num(ltas_res.df)}, \"len\": \{ltas_res.values.length()}, \"centerOfGravityHz\": \{fmt_opt_double(cog)}}"
 }

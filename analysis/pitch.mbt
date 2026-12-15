@@ -606,6 +606,27 @@ fn solve_viterbi_pitch(
 /// AC_HANNING (`periods_per_window = 3.0`, `use_gaussian = false`) and
 /// AC_GAUSS (`periods_per_window = 4.5` effective / `9.0` physical,
 /// `use_gaussian = true`).
+fn compute_global_stats(samples : FixedArray[Double]) -> (Double, Double) {
+  let nx = samples.length()
+  if nx == 0 {
+    return (0.0, 0.0)
+  }
+  let mut gmean = 0.0
+  for i in 0..<nx {
+    gmean += samples[i]
+  }
+  gmean /= nx.to_double()
+  let mut global_peak = 0.0
+  for i in 0..<nx {
+    let v = @math.abs(samples[i] - gmean)
+    if v > global_peak {
+      global_peak = v
+    }
+  }
+  (gmean, global_peak)
+}
+
+///|
 fn pitch_ac_core(
   samples : FixedArray[Double],
   sample_rate~ : Double,
@@ -621,6 +642,7 @@ fn pitch_ac_core(
   periods_per_window~ : Double,
   use_gaussian~ : Bool,
   auto_raise_candidates~ : Bool,
+  global_stats? : (Double, Double),
 ) -> @types.PitchTier {
   let empty : Array[@types.PitchFrame] = []
   let nx = samples.length()
@@ -683,17 +705,9 @@ fn pitch_ac_core(
     }
   }
   // Global absolute peak around the global mean (silence detection).
-  let mut gmean = 0.0
-  for i in 0..<nx {
-    gmean += samples[i]
-  }
-  gmean /= nx.to_double()
-  let mut global_peak = 0.0
-  for i in 0..<nx {
-    let v = @math.abs(samples[i] - gmean)
-    if v > global_peak {
-      global_peak = v
-    }
+  let (_gmean, global_peak) = match global_stats {
+    Some(gs) => gs
+    None => compute_global_stats(samples)
   }
   if global_peak == 0.0 {
     // Absolute silence: every frame is voiceless.

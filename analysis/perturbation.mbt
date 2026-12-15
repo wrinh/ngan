@@ -444,6 +444,10 @@ pub fn voice_breaks(
 ///|
 /// Compute the full Praat-style Voice Report combining pitch, pulses, HNR,
 /// fraction of locally unvoiced frames, voice breaks, jitter, and shimmer.
+///
+/// Optional precomputed `pitch`, `harmonicity`, and `pulses` are reused
+/// directly when supplied (e.g. when running pitch, harmonicity, and voice
+/// report together), avoiding redundant pitch/HNR/pulse computations.
 pub fn voice_report(
   samples : FixedArray[Double],
   sample_rate~ : Double,
@@ -454,13 +458,23 @@ pub fn voice_report(
   max_period_factor~ : Double = 1.3,
   max_amplitude_factor~ : Double = 1.6,
   use_filtered_ac~ : Bool = false,
+  pitch? : @types.PitchTier,
+  harmonicity? : @types.HarmonicityTier,
+  pulses? : @types.PointProcess,
 ) -> @types.VoiceReport {
-  let pt = if use_filtered_ac {
-    pitch_filtered_ac(samples, sample_rate~, pitch_floor~, pitch_ceiling~)
-  } else {
-    pitch_ac(samples, sample_rate~, pitch_floor~, pitch_ceiling~)
+  let pt = match pitch {
+    Some(p) => p
+    None =>
+      if use_filtered_ac {
+        pitch_filtered_ac(samples, sample_rate~, pitch_floor~, pitch_ceiling~)
+      } else {
+        pitch_ac(samples, sample_rate~, pitch_floor~, pitch_ceiling~)
+      }
   }
-  let pp = sound_and_pitch_to_point_process_cc(samples, sample_rate~, pitch=pt)
+  let pp = match pulses {
+    Some(p) => p
+    None => sound_and_pitch_to_point_process_cc(samples, sample_rate~, pitch=pt)
+  }
   let vb = voice_breaks(
     pt,
     pp,
@@ -494,7 +508,10 @@ pub fn voice_report(
     max_period_factor~,
     max_amplitude_factor~,
   )
-  let hnr = harmonicity_ac(samples, sample_rate~, min_pitch=pitch_floor)
+  let hnr = match harmonicity {
+    Some(h) => h
+    None => harmonicity_ac(samples, sample_rate~, min_pitch=pitch_floor)
+  }
   {
     pulses: pp.points,
     mean_pitch_hz: pt.mean(),

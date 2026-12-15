@@ -5,66 +5,23 @@
 // Ported from fon/Sound_to_Formant.cpp.
 
 ///|
-/// Formant analysis with the parameters of Praat's
-/// `To Formant (burg)...`.
+/// Run Praat Burg LPC formant analysis directly on an already resampled and
+/// pre-emphasized signal `data` at sampling rate `fs`.
 ///
-/// 1. The sound is resampled to `2 * max_formant_freq` Hz with a
-///    Kaiser-weighted band-limited sinc kernel (Praat zeroes the spectrum
-///    above the target Nyquist and interpolates with a 50-term sinc;
-///    ngan's Kaiser-12/32-crossing kernel reaches the same effect).
-/// 2. A first-order pre-emphasis with turnover `pre_emphasis_from` Hz is
-///    applied over the whole signal: `y[n] = x[n] - alpha x[n-1]` with
-///    `alpha = exp(-2 pi f / fs)` (Praat's Sound_preEmphasize).
-/// 3. Frames spanning `2 * window_length` seconds (Gaussian window,
-///    effective length `window_length`) are analysed with Burg LPC of
-///    order `2 * max_num_formants`.
-/// 4. The roots of `A(z)` (Durand-Kerner) are reflected into the unit
-///    circle like Praat's Roots_fixIntoUnitCircle; every upper-half-plane
-///    pole at least 50 Hz from DC and Nyquist becomes a formant with
-///    `F = theta * fs / 2 pi` and `B = -ln(r) * fs / pi`, sorted by
-///    ascending frequency (F1, F2, ...).
-///
-/// The default frame spacing is `0.25 * window_length` seconds. Frames
-/// are fitted symmetrically (Praat's shortTermAnalysis); windows at the
-/// edges are clipped to the sound like Praat.
-pub fn formants(
-  samples : FixedArray[Double],
-  sample_rate~ : Double,
+/// Enables sharing the expensive band-limited resampling + pre-emphasis
+/// front end across multiple formant passes or alongside `power_cepstrogram`
+/// / `cpps` when both target the same sampling rate and pre-emphasis corner.
+pub fn formants_from_preprocessed(
+  data : FixedArray[Double],
+  fs~ : Double,
   time_step~ : Double = 0.0,
   max_num_formants~ : Int32 = 5,
-  max_formant_freq~ : Double = 5500.0,
   window_length~ : Double = 0.025,
-  pre_emphasis_from~ : Double = 50.0,
 ) -> @types.FormantTier {
   let empty : Array[@types.FormantFrame] = []
-  let nx = samples.length()
-  if nx == 0 ||
-    sample_rate <= 0.0 ||
-    max_num_formants < 1 ||
-    max_formant_freq <= 0.0 ||
-    window_length <= 0.0 {
-    return { t1: 0.0, dt: 0.0, frames: empty, }
-  }
-  // 1) Band-limited resampling to 2 * max_formant_freq.
-  let target_fs = 2.0 * max_formant_freq
-  let same_rate = @math.abs(sample_rate - target_fs) < 1.0e-12 * sample_rate
-  let data : FixedArray[Double] = if same_rate {
-    let d = FixedArray::make(nx, 0.0)
-    for i in 0..<nx {
-      d[i] = samples[i]
-    }
-    d
-  } else {
-    @dsp.sinc_resample(samples, ratio=target_fs / sample_rate)
-  }
-  let fs = if same_rate { sample_rate } else { target_fs }
   let n = data.length()
-  // 2) First-order pre-emphasis over the whole signal.
-  let alpha = @math.exp(-2.0 * @math.PI * pre_emphasis_from / fs)
-  let mut i = n - 1
-  while i >= 1 {
-    data[i] -= alpha * data[i - 1]
-    i -= 1
+  if n == 0 || fs <= 0.0 || max_num_formants < 1 || window_length <= 0.0 {
+    return { t1: 0.0, dt: 0.0, frames: empty, }
   }
   // 3) Framing.
   let dt = if time_step > 0.0 { time_step } else { 0.25 * window_length }
@@ -156,4 +113,75 @@ pub fn formants(
     frames.push({ time: t, formants, })
   }
   { t1, dt, frames, }
+}
+
+///|
+/// Formant analysis with the parameters of Praat's
+/// `To Formant (burg)...`.
+///
+/// 1. The sound is resampled to `2 * max_formant_freq` Hz with a
+///    Kaiser-weighted band-limited sinc kernel (Praat zeroes the spectrum
+///    above the target Nyquist and interpolates with a 50-term sinc;
+///    ngan's Kaiser-12/32-crossing kernel reaches the same effect).
+/// 2. A first-order pre-emphasis with turnover `pre_emphasis_from` Hz is
+///    applied over the whole signal: `y[n] = x[n] - alpha x[n-1]` with
+///    `alpha = exp(-2 pi f / fs)` (Praat's Sound_preEmphasize).
+/// 3. Frames spanning `2 * window_length` seconds (Gaussian window,
+///    effective length `window_length`) are analysed with Burg LPC of
+///    order `2 * max_num_formants`.
+/// 4. The roots of `A(z)` (Durand-Kerner) are reflected into the unit
+///    circle like Praat's Roots_fixIntoUnitCircle; every upper-half-plane
+///    pole at least 50 Hz from DC and Nyquist becomes a formant with
+///    `F = theta * fs / 2 pi` and `B = -ln(r) * fs / pi`, sorted by
+///    ascending frequency (F1, F2, ...).
+///
+/// The default frame spacing is `0.25 * window_length` seconds. Frames
+/// are fitted symmetrically (Praat's shortTermAnalysis); windows at the
+/// edges are clipped to the sound like Praat.
+pub fn formants(
+  samples : FixedArray[Double],
+  sample_rate~ : Double,
+  time_step~ : Double = 0.0,
+  max_num_formants~ : Int32 = 5,
+  max_formant_freq~ : Double = 5500.0,
+  window_length~ : Double = 0.025,
+  pre_emphasis_from~ : Double = 50.0,
+) -> @types.FormantTier {
+  let empty : Array[@types.FormantFrame] = []
+  let nx = samples.length()
+  if nx == 0 ||
+    sample_rate <= 0.0 ||
+    max_num_formants < 1 ||
+    max_formant_freq <= 0.0 ||
+    window_length <= 0.0 {
+    return { t1: 0.0, dt: 0.0, frames: empty, }
+  }
+  // 1) Band-limited resampling to 2 * max_formant_freq.
+  let target_fs = 2.0 * max_formant_freq
+  let same_rate = @math.abs(sample_rate - target_fs) < 1.0e-12 * sample_rate
+  let data : FixedArray[Double] = if same_rate {
+    let d = FixedArray::make(nx, 0.0)
+    for i in 0..<nx {
+      d[i] = samples[i]
+    }
+    d
+  } else {
+    @dsp.sinc_resample(samples, ratio=target_fs / sample_rate)
+  }
+  let fs = if same_rate { sample_rate } else { target_fs }
+  let n = data.length()
+  // 2) First-order pre-emphasis over the whole signal.
+  let alpha = @math.exp(-2.0 * @math.PI * pre_emphasis_from / fs)
+  let mut i = n - 1
+  while i >= 1 {
+    data[i] -= alpha * data[i - 1]
+    i -= 1
+  }
+  formants_from_preprocessed(
+    data,
+    fs~,
+    time_step~,
+    max_num_formants~,
+    window_length~,
+  )
 }

@@ -541,12 +541,20 @@ pub fn resynthesize_psola(
   duration_factor~ : Double = 1.0,
   pitch_floor~ : Double = 75.0,
   pitch_ceiling~ : Double = 600.0,
+  pitch? : @types.PitchTier,
+  pulses? : @types.PointProcess,
 ) -> FixedArray[Double] {
   if samples.length() == 0 || sample_rate <= 0.0 {
     return FixedArray::make(0, 0.0)
   }
-  let pt = pitch_ac(samples, sample_rate~, pitch_floor~, pitch_ceiling~)
-  let pp = sound_and_pitch_to_point_process_cc(samples, sample_rate~, pitch=pt)
+  let pt = match pitch {
+    Some(p) => p
+    None => pitch_ac(samples, sample_rate~, pitch_floor~, pitch_ceiling~)
+  }
+  let pp = match pulses {
+    Some(p) => p
+    None => sound_and_pitch_to_point_process_cc(samples, sample_rate~, pitch=pt)
+  }
   let p_arr : Array[@types.PitchPoint] = []
   for p in pitch_points {
     p_arr.push(p)

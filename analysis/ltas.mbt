@@ -20,16 +20,44 @@ fn psd_to_db(p : Double) -> Double {
 }
 
 ///|
-/// Praat `Sound: To Ltas...`: Long-Term Average Spectrum with uniform
-/// bin width `bandwidth` Hz (default 100 Hz) in dB/Hz relative to
-/// `2e-5` Pa.
-pub fn ltas(
+/// Compute the one-sided full-signal FFT power spectrum `|X[k]|^2` for
+/// `k = 0..<=nfft/2` using `RealFftPlan` (or `FftPlan` for `nfft < 4`).
+/// Shared between `ltas` and `center_of_gravity`.
+fn compute_full_power_spectrum(
   samples : FixedArray[Double],
-  sample_rate~ : Double,
-  bandwidth~ : Double = 100.0,
-) -> @types.Ltas {
+) -> (Int32, FixedArray[Double]) {
   let nx = samples.length()
-  if nx == 0 || sample_rate <= 0.0 || bandwidth <= 0.0 {
+  let raw_nfft = @dsp.next_pow2(nx)
+  let nfft = if raw_nfft < 2 { 2 } else { raw_nfft }
+  let half = nfft / 2
+  let mag2 : FixedArray[Double] = FixedArray::make(half + 1, 0.0)
+  if nfft >= 4 {
+    let rplan = @dsp.RealFftPlan::new(nfft)
+    rplan.forward_power(samples, nx, mag2)
+  } else {
+    let re : FixedArray[Double] = FixedArray::make(nfft, 0.0)
+    let im : FixedArray[Double] = FixedArray::make(nfft, 0.0)
+    for i in 0..<nx {
+      re[i] = samples[i]
+    }
+    let plan = @dsp.FftPlan::new(nfft)
+    plan.transform(re, im, inverse=false)
+    for k in 0..<=half {
+      mag2[k] = re[k] * re[k] + im[k] * im[k]
+    }
+  }
+  (nfft, mag2)
+}
+
+///|
+fn ltas_from_power_spectrum(
+  mag2 : FixedArray[Double],
+  nfft~ : Int32,
+  nx~ : Int32,
+  sample_rate~ : Double,
+  bandwidth~ : Double,
+) -> @types.Ltas {
+  if nx <= 0 || sample_rate <= 0.0 || bandwidth <= 0.0 || nfft < 2 {
     return empty_ltas()
   }
   let nyquist = 0.5 * sample_rate
@@ -37,22 +65,12 @@ pub fn ltas(
   if nbins < 1 {
     return empty_ltas()
   }
-  let raw_nfft = @dsp.next_pow2(nx)
-  let nfft = if raw_nfft < 2 { 2 } else { raw_nfft }
   let half = nfft / 2
-  let re : FixedArray[Double] = FixedArray::make(nfft, 0.0)
-  let im : FixedArray[Double] = FixedArray::make(nfft, 0.0)
-  for i in 0..<nx {
-    re[i] = samples[i]
-  }
-  let plan = @dsp.FftPlan::new(nfft)
-  plan.transform(re, im, inverse=false)
   let denom = nx.to_double() * sample_rate
   let psd : FixedArray[Double] = FixedArray::make(half + 1, 0.0)
   for k in 0..<=half {
-    let mag2 = re[k] * re[k] + im[k] * im[k]
     let scale = if k == 0 || k == half { 1.0 } else { 2.0 }
-    psd[k] = scale * mag2 / denom
+    psd[k] = scale * mag2[k] / denom
   }
   let df_fft = sample_rate / nfft.to_double()
   let values : FixedArray[Double] = FixedArray::make(nbins, -300.0)
@@ -85,6 +103,23 @@ pub fn ltas(
     }
   }
   { f1: 0.5 * bandwidth, df: bandwidth, values, }
+}
+
+///|
+/// Praat `Sound: To Ltas...`: Long-Term Average Spectrum with uniform
+/// bin width `bandwidth` Hz (default 100 Hz) in dB/Hz relative to
+/// `2e-5` Pa.
+pub fn ltas(
+  samples : FixedArray[Double],
+  sample_rate~ : Double,
+  bandwidth~ : Double = 100.0,
+) -> @types.Ltas {
+  let nx = samples.length()
+  if nx == 0 || sample_rate <= 0.0 || bandwidth <= 0.0 {
+    return empty_ltas()
+  }
+  let (nfft, mag2) = compute_full_power_spectrum(samples)
+  ltas_from_power_spectrum(mag2, nfft~, nx~, sample_rate~, bandwidth~)
 }
 
 ///|

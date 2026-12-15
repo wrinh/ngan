@@ -23,6 +23,9 @@ import {
   spectrogramToDbMatrix,
   planAudioChunks,
   createNganWorker,
+  createNganWorkerPool,
+  NganWorkerPool,
+  NganWorkerClient,
 } from '../dist/index.js';
 
 function makeSine(freq, fs, duration) {
@@ -609,4 +612,320 @@ test('createNganWorker runs single RPCs, analyzeLongAudio with onProgress, and s
   } finally {
     await worker.terminate();
   }
+});
+
+test('NganEngine.analyze reuses intermediate results for pitch+harmonicity+voiceReport, formants+cpps, and mel+bark+mfcc', async () => {
+  const engine = await enginePromise;
+  const fs = 16000;
+  const vowel = makeVowel(180, 220, fs, 1.0);
+
+  // 1) pitch + harmonicity + voiceReport
+  const voiceBundle = engine.analyze(vowel, fs, {
+    pitch: { pitchFloor: 75, pitchCeiling: 600 },
+    harmonicity: { minPitch: 75 },
+    voiceReport: { pitchFloor: 75, pitchCeiling: 600 },
+  });
+  const voiceStats = engine.getCacheStats();
+  assert.ok(
+    voiceStats.hits >= 3,
+    `expected >= 3 intermediate cache hits (global_stats + pitch + harmonicity), got ${voiceStats.hits}`,
+  );
+  assert.ok(voiceBundle.pitch && voiceBundle.harmonicity && voiceBundle.voiceReport);
+
+  const refPitch = engine.analyzePitch(vowel, fs, { pitchFloor: 75, pitchCeiling: 600 });
+  const refHnr = engine.analyzeHarmonicity(vowel, fs, { minPitch: 75 });
+  const refVr = engine.analyzeVoiceReport(vowel, fs, { pitchFloor: 75, pitchCeiling: 600 });
+  assert.deepEqual(voiceBundle.pitch, refPitch);
+  assert.deepEqual(voiceBundle.harmonicity, refHnr);
+  assert.deepEqual(voiceBundle.voiceReport, refVr);
+
+  // 2) formants + cpps (matching 5000 Hz cutoff -> shared sinc_resample + pre-emphasis)
+  const formantCpps = engine.analyze(vowel, fs, {
+    formants: { maxFormantFreq: 5000, preEmphasisFrom: 50 },
+    cpps: { maximumFrequency: 5000, preEmphasisFrom: 50 },
+  });
+  const fcStats = engine.getCacheStats();
+  assert.ok(
+    fcStats.hits >= 1,
+    `expected >= 1 intermediate cache hit between formants & cpps, got ${fcStats.hits}`,
+  );
+  assert.ok(formantCpps.formants && formantCpps.cpps);
+
+  const refFormants = engine.analyzeFormants(vowel, fs, {
+    maxFormantFreq: 5000,
+    preEmphasisFrom: 50,
+  });
+  const refCpps = engine.analyzeCpps(vowel, fs, {
+    maximumFrequency: 5000,
+    preEmphasisFrom: 50,
+  });
+  assert.deepEqual(formantCpps.formants, refFormants);
+  assert.deepEqual(formantCpps.cpps, refCpps);
+
+  // 3) melSpectrogram + barkSpectrogram + mfcc (shared STFT pass + MelSpectrogram->MFCC)
+  const fbBundle = engine.analyze(vowel, fs, {
+    melSpectrogram: true,
+    barkSpectrogram: true,
+    mfcc: { numberOfCoefficients: 12 },
+  });
+  const fbStats = engine.getCacheStats();
+  assert.ok(
+    fbStats.hits >= 3,
+    `expected >= 3 intermediate cache hits for mel+bark+mfcc, got ${fbStats.hits}`,
+  );
+  assert.ok(fbBundle.melSpectrogram && fbBundle.barkSpectrogram && fbBundle.mfcc);
+
+  const refMel = engine.analyzeMelSpectrogram(vowel, fs);
+  const refBark = engine.analyzeBarkSpectrogram(vowel, fs);
+  const refMfcc = engine.analyzeMfcc(vowel, fs, { numberOfCoefficients: 12 });
+  assert.equal(fbBundle.melSpectrogram.values.length, refMel.values.length);
+  for (let i = 0; i < refMel.values.length; i++) {
+    assert.ok(Math.abs(fbBundle.melSpectrogram.values[i] - refMel.values[i]) < 1e-11);
+  }
+  assert.equal(fbBundle.barkSpectrogram.values.length, refBark.values.length);
+  for (let i = 0; i < refBark.values.length; i++) {
+    assert.ok(Math.abs(fbBundle.barkSpectrogram.values[i] - refBark.values[i]) < 1e-11);
+  }
+  assert.deepEqual(fbBundle.mfcc, refMfcc);
+
+  // 4) clearCache resets stats
+  engine.clearCache();
+  assert.deepEqual(engine.getCacheStats(), { hits: 0, misses: 0 });
+});
+
+test('createNganWorkerPool runs parallel RPCs, dependency-grouped analyze, parallel long-audio chunks, and abort', async () => {
+  const engine = await enginePromise;
+  const pool = await createNganWorkerPool({ poolSize: 3 });
+  assert.ok(pool instanceof NganWorkerPool);
+  assert.ok(pool instanceof NganWorkerClient);
+  assert.equal(pool.poolSize, 3);
+
+  try {
+    const fs = 16000;
+    const vowel = makeVowel(180, 230, fs, 2.0);
+
+    // 1) Parallel independent RPCs
+    const [pRes, fRes, cRes, sRes] = await Promise.all([
+      pool.analyzePitch(vowel, fs),
+      pool.analyzeFormants(vowel, fs, { maxFormantFreq: 5000 }),
+      pool.analyzeCpps(vowel, fs, { maximumFrequency: 5000 }),
+      pool.analyzeSpectral(vowel, fs),
+    ]);
+    assert.deepEqual(pRes, engine.analyzePitch(vowel, fs));
+    assert.deepEqual(fRes, engine.analyzeFormants(vowel, fs, { maxFormantFreq: 5000 }));
+    assert.deepEqual(cRes, engine.analyzeCpps(vowel, fs, { maximumFrequency: 5000 }));
+    assert.deepEqual(sRes, engine.analyzeSpectral(vowel, fs));
+
+    // 2) Dependency-grouped parallel multi-analysis (matches main-thread analyze exactly)
+    const multiOpts = {
+      intensity: true,
+      pitch: { pitchFloor: 75, pitchCeiling: 600 },
+      harmonicity: { minPitch: 75 },
+      voiceReport: { pitchFloor: 75, pitchCeiling: 600 },
+      formants: { maxFormantFreq: 5000 },
+      cpps: { maximumFrequency: 5000 },
+      melSpectrogram: true,
+      barkSpectrogram: true,
+      mfcc: { numberOfCoefficients: 12 },
+      spectrogram: { maxTimeColumns: 120 },
+      spectral: true,
+    };
+    const [poolMulti, mainMulti] = [
+      await pool.analyze(vowel, fs, multiOpts),
+      engine.analyze(vowel, fs, multiOpts),
+    ];
+    assert.deepEqual(poolMulti, mainMulti);
+
+    // 3) Parallel chunked long-audio with cpps & voiceReport + strict ordering
+    const longAudio = makeVowel(170, 240, fs, 4.0);
+    const longOpts = {
+      chunkDurationSeconds: 1.0,
+      overlapDurationSeconds: 0.2,
+      pitch: true,
+      harmonicity: true,
+      voiceReport: true,
+      formants: { maxFormantFreq: 5000 },
+      cpps: { maximumFrequency: 5000 },
+      melSpectrogram: true,
+      mfcc: true,
+    };
+    const progressPercents = [];
+    const poolLong = await pool.analyzeLongAudio(longAudio, fs, {
+      ...longOpts,
+      onProgress(p) {
+        progressPercents.push(p.percent);
+      },
+    });
+    const mainLong = await engine.analyzeLongAudio(longAudio, fs, longOpts);
+    assert.equal(poolLong.totalChunks, 4);
+    assert.equal(progressPercents.length, 4);
+    for (let i = 1; i < progressPercents.length; i++) {
+      assert.ok(progressPercents[i] > progressPercents[i - 1]);
+    }
+    assert.equal(progressPercents[3], 100);
+    assert.deepEqual(poolLong.pitch, mainLong.pitch);
+    assert.deepEqual(poolLong.harmonicity, mainLong.harmonicity);
+    assert.deepEqual(poolLong.formants, mainLong.formants);
+    assert.deepEqual(poolLong.cpps, mainLong.cpps);
+    assert.deepEqual(poolLong.voiceReport, mainLong.voiceReport);
+    assert.deepEqual(poolLong.mfcc, mainLong.mfcc);
+
+    // 4) streamLongAudio yields chunks strictly in ascending index order despite parallel workers
+    const streamedIndices = [];
+    for await (const chunk of pool.streamLongAudio(longAudio, fs, {
+      chunkDurationSeconds: 1.0,
+      overlapDurationSeconds: 0.2,
+      pitch: true,
+      formants: false,
+      intensity: false,
+    })) {
+      streamedIndices.push(chunk.chunkIndex);
+    }
+    assert.deepEqual(streamedIndices, [0, 1, 2, 3]);
+
+    // 5) AbortSignal cleanly aborts mid-flight
+    const ac = new AbortController();
+    ac.abort();
+    await assert.rejects(
+      pool.analyzeLongAudio(longAudio, fs, {
+        chunkDurationSeconds: 1.0,
+        signal: ac.signal,
+      }),
+      { name: 'AbortError' },
+    );
+  } finally {
+    await pool.terminate();
+  }
+});
+
+test('linear-memory staging and zero-JSON flat exports match legacy *_json exports bit-for-bit', async () => {
+  const engine = await enginePromise;
+  const fs = 16000;
+  // > 65,536 samples so multi-chunk staging loops (> 256 KB) are exercised for both f64 and f32.
+  const vowelF64 = makeVowel(180, 230, fs, 5.0);
+  assert.equal(vowelF64.length, 80000);
+  const vowelF32 = Float32Array.from(vowelF64);
+  const vowelArr = Array.from(vowelF64.subarray(0, 40000));
+
+  // Verify staging writeSamples exact parity across Float64Array, Float32Array, and number[]
+  engine.writeSamples(vowelF64);
+  for (const idx of [0, 1, 32767, 32768, 65535, 65536, 79999]) {
+    assert.equal(engine.exports.get_sample(idx), vowelF64[idx]);
+  }
+  engine.writeSamples(vowelF32);
+  for (const idx of [0, 1, 65535, 65536, 79999]) {
+    assert.equal(engine.exports.get_sample(idx), vowelF32[idx]);
+  }
+  engine.writeSamples(vowelArr);
+  for (const idx of [0, 1, 32767, 32768, 39999]) {
+    assert.equal(engine.exports.get_sample(idx), vowelArr[idx]);
+  }
+
+  // Construct a legacy engine with flat & staging exports stripped to compare against.
+  const legacyExports = { ...engine.exports };
+  delete legacyExports.memory;
+  delete legacyExports.staging_init;
+  delete legacyExports.staging_byte_len;
+  delete legacyExports.copy_samples_f64_from_staging;
+  delete legacyExports.copy_samples_f32_from_staging;
+  delete legacyExports.copy_out_matrix_f64_to_staging;
+  delete legacyExports.copy_out_samples_f64_to_staging;
+  delete legacyExports.copy_out_i32_to_staging;
+  delete legacyExports.analyze_intensity_flat_json;
+  delete legacyExports.analyze_pitch_flat_json;
+  delete legacyExports.analyze_pitch_filtered_ac_flat_json;
+  delete legacyExports.analyze_formants_flat_json;
+  delete legacyExports.analyze_harmonicity_flat_json;
+  delete legacyExports.analyze_mfcc_flat_json;
+  delete legacyExports.analyze_voice_report_flat_json;
+  delete legacyExports.analyze_spectral_flat_json;
+  const legacyEngine = new NganEngine(legacyExports);
+
+  const clip = makeVowel(180, 220, fs, 1.0);
+  const close = (a, b, tol = 1e-12) =>
+    assert.ok(Math.abs(a - b) <= tol * Math.max(1, Math.abs(b)), `got ${a}, expected ${b}`);
+
+  // Intensity
+  const iFlat = engine.analyzeIntensity(clip, fs);
+  const iLeg = legacyEngine.analyzeIntensity(clip, fs);
+  assert.equal(iFlat.values.length, iLeg.values.length);
+  for (let i = 0; i < iLeg.values.length; i++) close(iFlat.values[i], iLeg.values[i]);
+
+  // Pitch (ac, cc, filtered_ac)
+  for (const method of ['ac', 'cc', 'filtered_ac']) {
+    const pFlat = engine.analyzePitch(clip, fs, { method });
+    const pLeg = legacyEngine.analyzePitch(clip, fs, { method });
+    assert.equal(pFlat.frames.length, pLeg.frames.length);
+    for (let i = 0; i < pLeg.frames.length; i++) {
+      close(pFlat.frames[i].time, pLeg.frames[i].time);
+      close(pFlat.frames[i].strength, pLeg.frames[i].strength);
+      if (pLeg.frames[i].frequency === null) {
+        assert.equal(pFlat.frames[i].frequency, null);
+      } else {
+        close(pFlat.frames[i].frequency, pLeg.frames[i].frequency);
+      }
+    }
+  }
+
+  // Formants (raw & tracked)
+  for (const track of [false, true]) {
+    const fFlat = engine.analyzeFormants(clip, fs, { track });
+    const fLeg = legacyEngine.analyzeFormants(clip, fs, { track });
+    assert.equal(fFlat.frames.length, fLeg.frames.length);
+    for (let i = 0; i < fLeg.frames.length; i++) {
+      close(fFlat.frames[i].time, fLeg.frames[i].time);
+      assert.equal(fFlat.frames[i].formants.length, fLeg.frames[i].formants.length);
+      for (let j = 0; j < fLeg.frames[i].formants.length; j++) {
+        close(fFlat.frames[i].formants[j].frequency, fLeg.frames[i].formants[j].frequency);
+        close(fFlat.frames[i].formants[j].bandwidth, fLeg.frames[i].formants[j].bandwidth);
+      }
+    }
+  }
+
+  // Harmonicity (ac & cc)
+  for (const method of ['ac', 'cc']) {
+    const hFlat = engine.analyzeHarmonicity(clip, fs, { method });
+    const hLeg = legacyEngine.analyzeHarmonicity(clip, fs, { method });
+    assert.equal(hFlat.values.length, hLeg.values.length);
+    for (let i = 0; i < hLeg.values.length; i++) {
+      if (hLeg.values[i] === null) assert.equal(hFlat.values[i], null);
+      else close(hFlat.values[i], hLeg.values[i]);
+    }
+  }
+
+  // MFCC
+  const mFlat = engine.analyzeMfcc(clip, fs, { numberOfCoefficients: 12 });
+  const mLeg = legacyEngine.analyzeMfcc(clip, fs, { numberOfCoefficients: 12 });
+  assert.equal(mFlat.frames.length, mLeg.frames.length);
+  for (let i = 0; i < mLeg.frames.length; i++) {
+    close(mFlat.frames[i].time, mLeg.frames[i].time);
+    close(mFlat.frames[i].c0, mLeg.frames[i].c0);
+    assert.equal(mFlat.frames[i].coeffs.length, mLeg.frames[i].coeffs.length);
+    for (let j = 0; j < mLeg.frames[i].coeffs.length; j++) {
+      close(mFlat.frames[i].coeffs[j], mLeg.frames[i].coeffs[j]);
+    }
+  }
+
+  // VoiceReport
+  const vFlat = engine.analyzeVoiceReport(clip, fs);
+  const vLeg = legacyEngine.analyzeVoiceReport(clip, fs);
+  assert.equal(vFlat.pulses.length, vLeg.pulses.length);
+  for (let i = 0; i < vLeg.pulses.length; i++) close(vFlat.pulses[i], vLeg.pulses[i]);
+  assert.deepEqual(vFlat.jitter, vLeg.jitter);
+  assert.deepEqual(vFlat.shimmer, vLeg.shimmer);
+
+  // Spectral (LTAS + CoG)
+  const spFlat = engine.analyzeSpectral(clip, fs);
+  const spLeg = legacyEngine.analyzeSpectral(clip, fs);
+  assert.equal(spFlat.ltas.values.length, spLeg.ltas.values.length);
+  for (let i = 0; i < spLeg.ltas.values.length; i++) close(spFlat.ltas.values[i], spLeg.ltas.values[i]);
+  close(spFlat.centerOfGravityHz, spLeg.centerOfGravityHz);
+
+  // Spectrogram / Mel / Bark / Cepstrogram return Float64Array
+  const sg = engine.analyzeSpectrogram(clip, fs, { maxTimeColumns: 100 });
+  assert.ok(sg.power instanceof Float64Array);
+  const mel = engine.analyzeMelSpectrogram(clip, fs, { maxTimeColumns: 80 });
+  assert.ok(mel.values instanceof Float64Array);
+  const cpps = engine.analyzeCpps(clip, fs, { includeCepstrogram: true, maxTimeColumns: 80 });
+  assert.ok(cpps.cepstrogram.power instanceof Float64Array);
 });

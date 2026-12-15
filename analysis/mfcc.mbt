@@ -30,6 +30,141 @@ fn bark_filter_weight(dz : Double) -> Double {
 }
 
 ///|
+priv struct FilterBankPlan {
+  num_filters : Int32
+  k0 : FixedArray[Int32]
+  k1 : FixedArray[Int32]
+  weights : Array[FixedArray[Double]]
+}
+
+///|
+fn build_filterbank_plan(
+  sample_rate : Double,
+  nfft : Int32,
+  position_of_first_filter : Double,
+  distance_between_filters : Double,
+  maximum_frequency : Double,
+  use_bark : Bool,
+) -> FilterBankPlan? {
+  if distance_between_filters <= 0.0 {
+    return None
+  }
+  let half_nfft = nfft / 2
+  let nyquist_hz = 0.5 * sample_rate
+  let nyquist_scale = if use_bark {
+    @types.hz_to_bark(nyquist_hz)
+  } else {
+    @types.hz_to_mel(nyquist_hz)
+  }
+  let fmax_scale = if maximum_frequency > 0.0 &&
+    maximum_frequency < nyquist_scale {
+    maximum_frequency
+  } else {
+    nyquist_scale
+  }
+  if fmax_scale <= position_of_first_filter {
+    return None
+  }
+  let num_filters = @math.floor_int(
+      (fmax_scale - position_of_first_filter) / distance_between_filters,
+    ) +
+    1
+  if num_filters < 1 {
+    return None
+  }
+  let df_fft = sample_rate / nfft.to_double()
+  let bin_scales : FixedArray[Double] = FixedArray::make(half_nfft + 1, 0.0)
+  for k in 0..<=half_nfft {
+    let f = k.to_double() * df_fft
+    bin_scales[k] = if use_bark {
+      @types.hz_to_bark(f)
+    } else {
+      @types.hz_to_mel(f)
+    }
+  }
+  let filter_k0 : FixedArray[Int32] = FixedArray::make(num_filters, 0)
+  let filter_k1 : FixedArray[Int32] = FixedArray::make(num_filters, -1)
+  let filter_weights : Array[FixedArray[Double]] = []
+  for m in 0..<num_filters {
+    let fc = position_of_first_filter + m.to_double() * distance_between_filters
+    let mut k_lo = half_nfft + 1
+    let mut k_hi = -1
+    for k in 0..<=half_nfft {
+      let s = bin_scales[k]
+      let w = if use_bark {
+        bark_filter_weight(s - fc)
+      } else {
+        let d = 1.0 - @math.abs(s - fc) / distance_between_filters
+        if d > 0.0 {
+          d
+        } else {
+          0.0
+        }
+      }
+      if w > 0.0 {
+        if k < k_lo {
+          k_lo = k
+        }
+        if k > k_hi {
+          k_hi = k
+        }
+      }
+    }
+    if k_hi >= k_lo {
+      let span = k_hi - k_lo + 1
+      let arr : FixedArray[Double] = FixedArray::make(span, 0.0)
+      for j in 0..<span {
+        let s = bin_scales[k_lo + j]
+        arr[j] = if use_bark {
+          bark_filter_weight(s - fc)
+        } else {
+          let d = 1.0 - @math.abs(s - fc) / distance_between_filters
+          if d > 0.0 {
+            d
+          } else {
+            0.0
+          }
+        }
+      }
+      filter_k0[m] = k_lo
+      filter_k1[m] = k_hi
+      filter_weights.push(arr)
+    } else {
+      filter_weights.push(FixedArray::make(0, 0.0))
+    }
+  }
+  Some({ num_filters, k0: filter_k0, k1: filter_k1, weights: filter_weights, })
+}
+
+///|
+fn apply_filterbank_frame(
+  plan : FilterBankPlan,
+  bin_power : FixedArray[Double],
+  values : FixedArray[Double],
+  nframes : Int32,
+  iframe : Int32,
+  db_scale : Double,
+) -> Unit {
+  for m in 0..<plan.num_filters {
+    let k0 = plan.k0[m]
+    let k1 = plan.k1[m]
+    let mut sum_p = 0.0
+    if k1 >= k0 {
+      let ws = plan.weights[m]
+      for j in 0..<(k1 - k0 + 1) {
+        sum_p += ws[j] * bin_power[k0 + j]
+      }
+    }
+    let rel = sum_p / 4.0e-10
+    values[m * nframes + iframe] = if rel <= 1.0e-30 {
+      -300.0
+    } else {
+      db_scale * @math.ln(rel)
+    }
+  }
+}
+
+///|
 fn filterbank_spectrogram(
   samples : FixedArray[Double],
   sample_rate~ : Double,
@@ -60,26 +195,14 @@ fn filterbank_spectrogram(
     return empty_filterbank_matrix()
   }
   let (nframes, t1) = sa
-  let nyquist_hz = 0.5 * sample_rate
-  let nyquist_scale = if use_bark {
-    @types.hz_to_bark(nyquist_hz)
-  } else {
-    @types.hz_to_mel(nyquist_hz)
-  }
-  let fmax_scale = if maximum_frequency > 0.0 &&
-    maximum_frequency < nyquist_scale {
-    maximum_frequency
-  } else {
-    nyquist_scale
-  }
-  if fmax_scale <= position_of_first_filter {
-    return empty_filterbank_matrix()
-  }
-  let num_filters = @math.floor_int(
-      (fmax_scale - position_of_first_filter) / distance_between_filters,
-    ) +
-    1
-  if num_filters < 1 {
+  let raw_nfft = @dsp.next_pow2(nwin)
+  let nfft = if raw_nfft < 256 { 256 } else { raw_nfft }
+  let half_nfft = nfft / 2
+  guard build_filterbank_plan(
+      sample_rate, nfft, position_of_first_filter, distance_between_filters, maximum_frequency,
+      use_bark,
+    )
+    is Some(fb_plan) else {
     return empty_filterbank_matrix()
   }
   let win = @dsp.gaussian_window(nwin)
@@ -90,79 +213,11 @@ fn filterbank_spectrogram(
   if windowssq <= 0.0 {
     return empty_filterbank_matrix()
   }
-  let raw_nfft = @dsp.next_pow2(nwin)
-  let nfft = if raw_nfft < 256 { 256 } else { raw_nfft }
-  let half_nfft = nfft / 2
-  let df_fft = sample_rate / nfft.to_double()
-  let bin_scales : FixedArray[Double] = FixedArray::make(half_nfft + 1, 0.0)
-  for k in 0..<=half_nfft {
-    let f = k.to_double() * df_fft
-    bin_scales[k] = if use_bark {
-      @types.hz_to_bark(f)
-    } else {
-      @types.hz_to_mel(f)
-    }
-  }
-  // Precompute sparse filterbank weights as (k_start, k_end, weights_array) per filter.
-  let filter_k0 : FixedArray[Int32] = FixedArray::make(num_filters, 0)
-  let filter_k1 : FixedArray[Int32] = FixedArray::make(num_filters, -1)
-  let filter_weights : Array[FixedArray[Double]] = []
-  for m in 0..<num_filters {
-    let fc = position_of_first_filter + m.to_double() * distance_between_filters
-    let mut k_lo = half_nfft + 1
-    let mut k_hi = -1
-    let temp_w : Array[Double] = []
-    for k in 0..<=half_nfft {
-      let s = bin_scales[k]
-      let w = if use_bark {
-        bark_filter_weight(s - fc)
-      } else {
-        let d = 1.0 - @math.abs(s - fc) / distance_between_filters
-        if d > 0.0 {
-          d
-        } else {
-          0.0
-        }
-      }
-      if w > 0.0 {
-        if k < k_lo {
-          k_lo = k
-        }
-        if k > k_hi {
-          k_hi = k
-        }
-        temp_w.push(w)
-      }
-    }
-    if k_hi >= k_lo {
-      // Rebuild dense slice [k_lo..<=k_hi] to keep evaluation branchless.
-      let span = k_hi - k_lo + 1
-      let arr : FixedArray[Double] = FixedArray::make(span, 0.0)
-      for j in 0..<span {
-        let s = bin_scales[k_lo + j]
-        arr[j] = if use_bark {
-          bark_filter_weight(s - fc)
-        } else {
-          let d = 1.0 - @math.abs(s - fc) / distance_between_filters
-          if d > 0.0 {
-            d
-          } else {
-            0.0
-          }
-        }
-      }
-      filter_k0[m] = k_lo
-      filter_k1[m] = k_hi
-      filter_weights.push(arr)
-    } else {
-      filter_weights.push(FixedArray::make(0, 0.0))
-    }
-  }
   let rplan = @dsp.RealFftPlan::new(nfft)
   let frame_buf : FixedArray[Double] = FixedArray::make(nwin, 0.0)
   let bin_power : FixedArray[Double] = FixedArray::make(half_nfft + 1, 0.0)
   let values : FixedArray[Double] = FixedArray::make(
-    num_filters * nframes,
+    fb_plan.num_filters * nframes,
     -300.0,
   )
   let energy_scale = 1.0 / (windowssq * nfft.to_double())
@@ -205,23 +260,9 @@ fn filterbank_spectrogram(
     for k in 1..<half_nfft {
       bin_power[k] *= two_scale
     }
-    for m in 0..<num_filters {
-      let k0 = filter_k0[m]
-      let k1 = filter_k1[m]
-      let mut sum_p = 0.0
-      if k1 >= k0 {
-        let ws = filter_weights[m]
-        for j in 0..<(k1 - k0 + 1) {
-          sum_p += ws[j] * bin_power[k0 + j]
-        }
-      }
-      let rel = sum_p / 4.0e-10
-      values[m * nframes + iframe] = if rel <= 1.0e-30 {
-        -300.0
-      } else {
-        db_scale * @math.ln(rel)
-      }
-    }
+    apply_filterbank_frame(
+      fb_plan, bin_power, values, nframes, iframe, db_scale,
+    )
   }
   {
     t1,
@@ -229,9 +270,151 @@ fn filterbank_spectrogram(
     number_of_time_frames: nframes,
     f1: position_of_first_filter,
     df: distance_between_filters,
-    number_of_filters: num_filters,
+    number_of_filters: fb_plan.num_filters,
     values,
   }
+}
+
+///|
+/// Compute both Praat `MelSpectrogram` and `BarkSpectrogram` in a single
+/// STFT pass when both share the same `window_length` and `time_step`.
+pub fn mel_and_bark_spectrogram(
+  samples : FixedArray[Double],
+  sample_rate~ : Double,
+  window_length~ : Double = 0.015,
+  time_step~ : Double = 0.005,
+  mel_first_filter~ : Double = 100.0,
+  mel_distance~ : Double = 100.0,
+  mel_max_freq~ : Double = 0.0,
+  bark_first_filter~ : Double = 1.0,
+  bark_distance~ : Double = 1.0,
+  bark_max_freq~ : Double = 0.0,
+) -> (@types.FilterBankMatrix, @types.FilterBankMatrix) {
+  let nx = samples.length()
+  if nx == 0 || sample_rate <= 0.0 || window_length <= 0.0 || time_step <= 0.0 {
+    return (empty_filterbank_matrix(), empty_filterbank_matrix())
+  }
+  let dx = 1.0 / sample_rate
+  let dur = nx.to_double() * dx
+  let physical_width = 2.0 * window_length
+  let halfnsamp = @math.floor_int(physical_width * sample_rate) / 2
+  let nwin = halfnsamp * 2
+  if halfnsamp < 2 || nwin < 4 {
+    return (empty_filterbank_matrix(), empty_filterbank_matrix())
+  }
+  guard short_term_analysis(dur, nwin.to_double() * dx, time_step) is Some(sa) else {
+    return (empty_filterbank_matrix(), empty_filterbank_matrix())
+  }
+  let (nframes, t1) = sa
+  let raw_nfft = @dsp.next_pow2(nwin)
+  let nfft = if raw_nfft < 256 { 256 } else { raw_nfft }
+  let half_nfft = nfft / 2
+  let mel_plan_opt = build_filterbank_plan(
+    sample_rate, nfft, mel_first_filter, mel_distance, mel_max_freq, false,
+  )
+  let bark_plan_opt = build_filterbank_plan(
+    sample_rate, nfft, bark_first_filter, bark_distance, bark_max_freq, true,
+  )
+  if mel_plan_opt is None && bark_plan_opt is None {
+    return (empty_filterbank_matrix(), empty_filterbank_matrix())
+  }
+  let win = @dsp.gaussian_window(nwin)
+  let mut windowssq = 0.0
+  for i in 0..<nwin {
+    windowssq += win[i] * win[i]
+  }
+  if windowssq <= 0.0 {
+    return (empty_filterbank_matrix(), empty_filterbank_matrix())
+  }
+  let rplan = @dsp.RealFftPlan::new(nfft)
+  let frame_buf : FixedArray[Double] = FixedArray::make(nwin, 0.0)
+  let bin_power : FixedArray[Double] = FixedArray::make(half_nfft + 1, 0.0)
+  let mel_values : FixedArray[Double] = match mel_plan_opt {
+    Some(p) => FixedArray::make(p.num_filters * nframes, -300.0)
+    None => FixedArray::make(0, 0.0)
+  }
+  let bark_values : FixedArray[Double] = match bark_plan_opt {
+    Some(p) => FixedArray::make(p.num_filters * nframes, -300.0)
+    None => FixedArray::make(0, 0.0)
+  }
+  let energy_scale = 1.0 / (windowssq * nfft.to_double())
+  let db_scale = 10.0 / @math.LN10
+  for iframe in 0..<nframes {
+    let t = t1 + iframe.to_double() * time_step
+    let lo = low_index(t, sample_rate)
+    let start = lo + 1 - halfnsamp
+    let mut mean = 0.0
+    if start >= 0 && start + nwin <= nx {
+      for k in 0..<nwin {
+        mean += samples[start + k]
+      }
+      mean /= nwin.to_double()
+      for k in 0..<nwin {
+        frame_buf[k] = (samples[start + k] - mean) * win[k]
+      }
+    } else {
+      let mut count = 0
+      for k in 0..<nwin {
+        let idx = start + k
+        if idx >= 0 && idx < nx {
+          mean += samples[idx]
+          count += 1
+        }
+      }
+      if count > 0 {
+        mean /= count.to_double()
+      }
+      for k in 0..<nwin {
+        let idx = start + k
+        let v = if idx >= 0 && idx < nx { samples[idx] - mean } else { 0.0 }
+        frame_buf[k] = v * win[k]
+      }
+    }
+    rplan.forward_power(frame_buf, nwin, bin_power)
+    bin_power[0] *= energy_scale
+    bin_power[half_nfft] *= energy_scale
+    let two_scale = 2.0 * energy_scale
+    for k in 1..<half_nfft {
+      bin_power[k] *= two_scale
+    }
+    if mel_plan_opt is Some(p) {
+      apply_filterbank_frame(
+        p, bin_power, mel_values, nframes, iframe, db_scale,
+      )
+    }
+    if bark_plan_opt is Some(p) {
+      apply_filterbank_frame(
+        p, bin_power, bark_values, nframes, iframe, db_scale,
+      )
+    }
+  }
+  let mel_mat : @types.FilterBankMatrix = match mel_plan_opt {
+    Some(p) =>
+      {
+        t1,
+        dt: time_step,
+        number_of_time_frames: nframes,
+        f1: mel_first_filter,
+        df: mel_distance,
+        number_of_filters: p.num_filters,
+        values: mel_values,
+      }
+    None => empty_filterbank_matrix()
+  }
+  let bark_mat : @types.FilterBankMatrix = match bark_plan_opt {
+    Some(p) =>
+      {
+        t1,
+        dt: time_step,
+        number_of_time_frames: nframes,
+        f1: bark_first_filter,
+        df: bark_distance,
+        number_of_filters: p.num_filters,
+        values: bark_values,
+      }
+    None => empty_filterbank_matrix()
+  }
+  (mel_mat, bark_mat)
 }
 
 ///|

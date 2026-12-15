@@ -8,6 +8,52 @@
 //   formant-corrected `H1*-H2*`, `H1-A1..A3`, and spectral slope).
 
 ///|
+fn center_of_gravity_from_power_spectrum(
+  mag2 : FixedArray[Double],
+  nfft~ : Int32,
+  sample_rate~ : Double,
+  power~ : Double,
+  fmin~ : Double,
+  fmax~ : Double,
+) -> Double? {
+  if nfft < 2 || sample_rate <= 0.0 || power <= 0.0 {
+    return None
+  }
+  let half = nfft / 2
+  let nyquist = 0.5 * sample_rate
+  let lo = if fmax <= fmin { 0.0 } else { fmin }
+  let hi = if fmax <= fmin { nyquist } else { @math.dmin(fmax, nyquist) }
+  let df = sample_rate / nfft.to_double()
+  let mut sum_fw = 0.0
+  let mut sum_w = 0.0
+  for k in 0..<=half {
+    let f = k.to_double() * df
+    if f < lo || f > hi {
+      continue
+    }
+    let m2 = mag2[k]
+    let base_w = if power == 2.0 {
+      m2
+    } else if power == 1.0 {
+      m2.sqrt()
+    } else if m2 > 0.0 {
+      @math.pow(m2, 0.5 * power)
+    } else {
+      0.0
+    }
+    let trap = if k == 0 || k == half { 0.5 } else { 1.0 }
+    let w = base_w * trap
+    sum_fw += f * w
+    sum_w += w
+  }
+  if sum_w > 0.0 {
+    Some(sum_fw / sum_w)
+  } else {
+    None
+  }
+}
+
+///|
 /// Praat `Spectrum: Get centre of gravity...` over `[fmin, fmax]` (full
 /// `[0, Nyquist]` when `fmax <= fmin`):
 /// `sum f * |S(f)|^power / sum |S(f)|^power`.
@@ -26,47 +72,15 @@ pub fn center_of_gravity(
   if nx == 0 || sample_rate <= 0.0 || power <= 0.0 {
     return None
   }
-  let raw_nfft = @dsp.next_pow2(nx)
-  let nfft = if raw_nfft < 2 { 2 } else { raw_nfft }
-  let half = nfft / 2
-  let re : FixedArray[Double] = FixedArray::make(nfft, 0.0)
-  let im : FixedArray[Double] = FixedArray::make(nfft, 0.0)
-  for i in 0..<nx {
-    re[i] = samples[i]
-  }
-  let plan = @dsp.FftPlan::new(nfft)
-  plan.transform(re, im, inverse=false)
-  let nyquist = 0.5 * sample_rate
-  let lo = if fmax <= fmin { 0.0 } else { fmin }
-  let hi = if fmax <= fmin { nyquist } else { @math.dmin(fmax, nyquist) }
-  let df = sample_rate / nfft.to_double()
-  let mut sum_fw = 0.0
-  let mut sum_w = 0.0
-  for k in 0..<=half {
-    let f = k.to_double() * df
-    if f < lo || f > hi {
-      continue
-    }
-    let mag2 = re[k] * re[k] + im[k] * im[k]
-    let base_w = if power == 2.0 {
-      mag2
-    } else if power == 1.0 {
-      mag2.sqrt()
-    } else if mag2 > 0.0 {
-      @math.pow(mag2, 0.5 * power)
-    } else {
-      0.0
-    }
-    let trap = if k == 0 || k == half { 0.5 } else { 1.0 }
-    let w = base_w * trap
-    sum_fw += f * w
-    sum_w += w
-  }
-  if sum_w > 0.0 {
-    Some(sum_fw / sum_w)
-  } else {
-    None
-  }
+  let (nfft, mag2) = compute_full_power_spectrum(samples)
+  center_of_gravity_from_power_spectrum(
+    mag2,
+    nfft~,
+    sample_rate~,
+    power~,
+    fmin~,
+    fmax~,
+  )
 }
 
 ///|

@@ -7,3 +7,4 @@ target/
 npm/node_modules/
 npm/dist/
 npm/*.tgz
+AGENTS.md

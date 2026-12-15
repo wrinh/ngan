@@ -81,22 +81,49 @@ export class NganStreamSession {
   /**
    * Push a chunk of mono PCM samples at `this.sampleRate` into the WASM ring
    * buffer and emit sliding-window frame analyses every `hopSamples`.
+   *
+   * Uses bulk linear-memory staging between hop boundaries to avoid per-sample
+   * JS <-> WASM boundary calls.
    */
   pushSamples(chunk: SampleArray): StreamFrameResult[] {
     const emitted: StreamFrameResult[] = [];
     const len = chunk.length;
-    for (let i = 0; i < len; i++) {
-      this.exports.ring_push(chunk[i] ?? 0);
-      this.samplesSinceLastHop += 1;
-      if (
-        this.samplesSinceLastHop >= this.hopSamples &&
-        this.exports.ring_len() >= this.windowSamples
-      ) {
-        this.samplesSinceLastHop = 0;
-        const frame = this.analyzeLatestFrame();
-        if (frame) {
-          emitted.push(frame);
-          this.onFrame?.(frame);
+    let offset = 0;
+    while (offset < len) {
+      const remaining = Math.max(1, this.hopSamples - this.samplesSinceLastHop);
+      const step = Math.min(len - offset, remaining);
+      const pushed = this.engine.pushRingSamples(chunk, offset, offset + step);
+      offset += pushed;
+      this.samplesSinceLastHop += pushed;
+      if (this.samplesSinceLastHop >= this.hopSamples) {
+        if (this.exports.ring_len() >= this.windowSamples) {
+          this.samplesSinceLastHop = 0;
+          const frame = this.analyzeLatestFrame();
+          if (frame) {
+            emitted.push(frame);
+            this.onFrame?.(frame);
+          }
+        } else {
+          // Keep waiting for enough buffered samples; avoid tight 1-sample loop.
+          const deficit = this.windowSamples - this.exports.ring_len();
+          if (deficit > 0 && offset < len) {
+            const fill = Math.min(len - offset, deficit);
+            const filled = this.engine.pushRingSamples(
+              chunk,
+              offset,
+              offset + fill,
+            );
+            offset += filled;
+            this.samplesSinceLastHop += filled;
+            if (this.exports.ring_len() >= this.windowSamples) {
+              this.samplesSinceLastHop = 0;
+              const frame = this.analyzeLatestFrame();
+              if (frame) {
+                emitted.push(frame);
+                this.onFrame?.(frame);
+              }
+            }
+          }
         }
       }
     }

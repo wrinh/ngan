@@ -2,6 +2,7 @@
 package "wrinh/ngan"
 
 import {
+  "wrinh/ngan/analysis",
   "wrinh/ngan/types",
 }
 
@@ -46,6 +47,8 @@ pub fn erb_to_hz(Double) -> Double
 
 pub fn formants(FixedArray[Double], sample_rate~ : Double, time_step? : Double, max_num_formants? : Int32, max_formant_freq? : Double, window_length? : Double, pre_emphasis_from? : Double) -> @types.FormantTier
 
+pub fn formants_from_preprocessed(FixedArray[Double], fs~ : Double, time_step? : Double, max_num_formants? : Int32, window_length? : Double) -> @types.FormantTier
+
 pub fn harmonicity_ac(FixedArray[Double], sample_rate~ : Double, time_step? : Double, min_pitch? : Double, silence_threshold? : Double, periods_per_window? : Double) -> @types.HarmonicityTier
 
 pub fn harmonicity_cc(FixedArray[Double], sample_rate~ : Double, time_step? : Double, min_pitch? : Double, silence_threshold? : Double, periods_per_window? : Double) -> @types.HarmonicityTier
@@ -63,6 +66,8 @@ pub fn intensity(FixedArray[Double], sample_rate~ : Double, min_pitch? : Double,
 pub fn jitter(@types.PointProcess, tmin? : Double, tmax? : Double, shortest_period? : Double, longest_period? : Double, max_period_factor? : Double) -> @types.JitterMetrics
 
 pub fn ltas(FixedArray[Double], sample_rate~ : Double, bandwidth? : Double) -> @types.Ltas
+
+pub fn mel_and_bark_spectrogram(FixedArray[Double], sample_rate~ : Double, window_length? : Double, time_step? : Double, mel_first_filter? : Double, mel_distance? : Double, mel_max_freq? : Double, bark_first_filter? : Double, bark_distance? : Double, bark_max_freq? : Double) -> (@types.FilterBankMatrix, @types.FilterBankMatrix)
 
 pub fn mel_spectrogram(FixedArray[Double], sample_rate~ : Double, window_length? : Double, time_step? : Double, position_of_first_filter? : Double, distance_between_filters? : Double, maximum_frequency? : Double) -> @types.FilterBankMatrix
 
@@ -84,9 +89,11 @@ pub fn point_process_cc(FixedArray[Double], sample_rate~ : Double, pitch_floor? 
 
 pub fn power_cepstrogram(FixedArray[Double], sample_rate~ : Double, pitch_floor? : Double, time_step? : Double, maximum_frequency? : Double, pre_emphasis_from? : Double) -> @types.PowerCepstrogram
 
+pub fn power_cepstrogram_from_preprocessed(FixedArray[Double], fs~ : Double, pitch_floor? : Double, time_step? : Double) -> @types.PowerCepstrogram
+
 pub fn resynthesize_manipulation(FixedArray[Double], @types.Manipulation, pitch_floor? : Double, pitch_ceiling? : Double, max_period_factor? : Double) -> FixedArray[Double]
 
-pub fn resynthesize_psola(FixedArray[Double], sample_rate~ : Double, pitch_points? : ArrayView[@types.PitchPoint], duration_points? : ArrayView[@types.DurationPoint], pitch_scale? : Double, pitch_shift_semitones? : Double, duration_factor? : Double, pitch_floor? : Double, pitch_ceiling? : Double) -> FixedArray[Double]
+pub fn resynthesize_psola(FixedArray[Double], sample_rate~ : Double, pitch_points? : ArrayView[@types.PitchPoint], duration_points? : ArrayView[@types.DurationPoint], pitch_scale? : Double, pitch_shift_semitones? : Double, duration_factor? : Double, pitch_floor? : Double, pitch_ceiling? : Double, pitch? : @types.PitchTier, pulses? : @types.PointProcess) -> FixedArray[Double]
 
 pub fn semitones_to_hz(Double, reference_hz? : Double) -> Double
 
@@ -116,7 +123,7 @@ pub fn track_formants(@types.FormantTier, num_tracks? : Int32, ref_f1? : Double,
 
 pub fn voice_breaks(@types.PitchTier, @types.PointProcess, tmin? : Double, tmax? : Double, pitch_floor? : Double, max_period_factor? : Double) -> @types.VoiceBreaks
 
-pub fn voice_report(FixedArray[Double], sample_rate~ : Double, tmin? : Double, tmax? : Double, pitch_floor? : Double, pitch_ceiling? : Double, max_period_factor? : Double, max_amplitude_factor? : Double, use_filtered_ac? : Bool) -> @types.VoiceReport
+pub fn voice_report(FixedArray[Double], sample_rate~ : Double, tmin? : Double, tmax? : Double, pitch_floor? : Double, pitch_ceiling? : Double, max_period_factor? : Double, max_amplitude_factor? : Double, use_filtered_ac? : Bool, pitch? : @types.PitchTier, harmonicity? : @types.HarmonicityTier, pulses? : @types.PointProcess) -> @types.VoiceReport
 
 // Errors
 
@@ -124,6 +131,8 @@ pub fn voice_report(FixedArray[Double], sample_rate~ : Double, tmin? : Double, t
 
 // Type aliases
 pub using @types {type AcousticAnalysisResult}
+
+pub using @analysis {type AnalysisContext}
 
 pub using @types {type DurationPoint}
 

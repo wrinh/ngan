@@ -107,29 +107,35 @@ export async function resolveWasmBytes(source?: WasmSource): Promise<BufferSourc
 }
 
 /**
+ * Resolve and compile the `ngan` WebAssembly GC module once so it can be
+ * instantiated locally or cloned across a Worker Pool without recompiling.
+ */
+export async function compileNganWasmModule(
+  source?: WasmSource,
+): Promise<WebAssembly.Module> {
+  if (source instanceof WebAssembly.Module) {
+    return source;
+  }
+  const bytes = await resolveWasmBytes(source);
+  const compileFn = WebAssembly.compile as unknown as CompileWithBuiltins;
+  try {
+    return await compileFn(bytes, { builtins: ['js-string'] });
+  } catch (err) {
+    throw new Error(
+      'Failed to compile ngan WebAssembly GC module (requires WasmGC + js-string builtins: Chrome 130+, Firefox 134+, Safari 18.4+, or Node 22+): ' +
+        String(err),
+    );
+  }
+}
+
+/**
  * Compile and instantiate the `ngan` WebAssembly GC module using the
  * `wasm:js-string` builtins and MoonBit string literal global imports.
  */
 export async function loadNganWasm(
   options: NganInitOptions = {},
 ): Promise<NganWasmExports> {
-  const { wasmSource } = options;
-  let mod: WebAssembly.Module;
-
-  if (wasmSource instanceof WebAssembly.Module) {
-    mod = wasmSource;
-  } else {
-    const bytes = await resolveWasmBytes(wasmSource);
-    const compileFn = WebAssembly.compile as unknown as CompileWithBuiltins;
-    try {
-      mod = await compileFn(bytes, { builtins: ['js-string'] });
-    } catch (err) {
-      throw new Error(
-        'Failed to compile ngan WebAssembly GC module (requires WasmGC + js-string builtins: Chrome 130+, Firefox 134+, Safari 18.4+, or Node 22+): ' +
-          String(err),
-      );
-    }
-  }
+  const mod = await compileNganWasmModule(options.wasmSource);
 
   const stringGlobals: Record<string, string> = {};
   for (const im of WebAssembly.Module.imports(mod)) {

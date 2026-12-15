@@ -8,7 +8,7 @@
 
 Praat-compatible acoustic analysis & TD-PSOLA synthesis engine (`To Intensity...`, `To Pitch (ac/cc/filtered ac)...`, `To Formant (burg)...`, `Formant: Track...`, `To Spectrogram...`, `To MelSpectrogram...`, `To BarkSpectrogram...`, `To MFCC...`, `To PowerCepstrogram...`, `Get CPPS...`, `To Harmonicity...`, jitter/shimmer & voice breaks, LTAS, `.TextGrid` segment summarization, and TD-PSOLA `Manipulation`) compiled from pure [MoonBit](https://www.moonbitlang.com/) to **WebAssembly GC** (zero external runtime dependencies).
 
-Includes out-of-the-box TypeScript types, a **Web Worker wrapper** (`createNganWorker`), **overlap-save chunked & streaming long-audio analysis** (`analyzeLongAudio` / `streamLongAudio` + `onProgress`), a Web Audio API decoding/resampling bridge (`decodeAudio`), and real-time microphone streaming powered by an `AudioWorklet` + WASM-side O(1) circular ring buffer.
+Includes out-of-the-box TypeScript types, a **Web Worker Pool** (`createNganWorkerPool` / `createNganWorker`), **automatic intermediate result reuse** across combined analyses (`analyze` / `analyzeAll` / `analyzeLongAudio`), **overlap-save chunked & streaming long-audio analysis** (`analyzeLongAudio` / `streamLongAudio` + `onProgress`), a Web Audio API decoding/resampling bridge (`decodeAudio`), and real-time microphone streaming powered by an `AudioWorklet` + WASM-side O(1) circular ring buffer.
 
 > **Browser / Runtime requirements**: WebAssembly GC with `wasm:js-string` builtins (Chrome 130+, Firefox 134+, Safari 18.4+, or Node.js 22+).
 
@@ -45,22 +45,37 @@ if (result.spectrogram) {
 }
 ```
 
-## Web Worker & Long-Audio Chunked Analysis (`createNganWorker`)
+## Worker Pool, Intermediate Reuse & Long-Audio Chunked Analysis (`createNganWorkerPool` / `createNganWorker`)
 
-Offload heavy acoustic analysis or multi-minute / multi-hour recordings onto a background thread with overlap-save chunking (avoiding chunk-boundary window and Viterbi edge artifacts), progress callbacks, and cancellation:
+Offload heavy acoustic analysis or multi-minute / multi-hour recordings onto a **Worker Pool** (compiles the WasmGC module once and shares it across workers, executes chunks and independent analysis groups in parallel, and automatically reuses intermediate results within dependent groups such as `pitch + harmonicity + voiceReport`, `formants + cpps`, and `melSpectrogram + barkSpectrogram + mfcc`):
 
 ```ts
-import { createNganWorker } from '@wrinh/ngan';
+import { createNganWorkerPool } from '@wrinh/ngan';
 
-const worker = await createNganWorker();
+// Spawns up to 4 workers by default (or set poolSize explicitly);
+// createNganWorker() is also backed by the same Worker Pool.
+const pool = await createNganWorkerPool({ poolSize: 4 });
 const controller = new AbortController();
 
-// 1. Chunked analysis with progress callbacks and stitched full-recording tiers
-const analysis = await worker.analyzeLongAudio(longSamples, sampleRate, {
+// 1. Selective multi-analysis with automatic intermediate reuse & dependency-aware parallelism
+const combined = await pool.analyze(samples, sampleRate, {
+  pitch: { pitchFloor: 75, pitchCeiling: 600 },
+  harmonicity: { minPitch: 75 },
+  voiceReport: { pitchFloor: 75, pitchCeiling: 600 }, // reuses pitch & HNR
+  formants: { maxFormantFreq: 5000 },
+  cpps: { maximumFrequency: 5000 }, // shares sinc_resample + pre-emphasis with formants
+  melSpectrogram: true,
+  barkSpectrogram: true, // shares single STFT pass with Mel
+  mfcc: { numberOfCoefficients: 12 }, // reuses MelSpectrogram
+});
+
+// 2. Parallel overlap-save chunked analysis with progress callbacks and stitched tiers
+const analysis = await pool.analyzeLongAudio(longSamples, sampleRate, {
   chunkDurationSeconds: 20,
   overlapDurationSeconds: 0.5,
   pitch: { method: 'filtered_ac' },
-  formants: { track: true },
+  formants: { maxFormantFreq: 5000, track: true },
+  cpps: { maximumFrequency: 5000 },
   melSpectrogram: true,
   mfcc: { numberOfCoefficients: 12 },
   signal: controller.signal,
@@ -75,25 +90,27 @@ const analysis = await worker.analyzeLongAudio(longSamples, sampleRate, {
   },
 });
 
-// 2. Or stream chunks incrementally with for-await-of
-for await (const chunk of worker.streamLongAudio(longSamples, sampleRate, {
+// 3. Stream chunks in strict ascending order while workers compute ahead in parallel
+for await (const chunk of pool.streamLongAudio(longSamples, sampleRate, {
   chunkDurationSeconds: 10,
   spectrogram: true,
 })) {
   renderChunk(chunk);
 }
 
-// Direct single-call RPCs also run off the main thread:
-const cpps = await worker.analyzeCpps(samples, sampleRate);
-const shifted = await worker.manipulatePsola(samples, sampleRate, {
-  pitchShiftSemitones: 3,
-  durationFactor: 1.15,
-});
+// Concurrent single-call RPCs fan out across idle pool workers:
+const [cpps, shifted] = await Promise.all([
+  pool.analyzeCpps(samples, sampleRate),
+  pool.manipulatePsola(samples, sampleRate, {
+    pitchShiftSemitones: 3,
+    durationFactor: 1.15,
+  }),
+]);
 
-await worker.terminate();
+await pool.terminate();
 ```
 
-`analyzeLongAudio()` and `streamLongAudio()` are also available directly on `NganEngine` for main-thread or custom-worker usage.
+`analyze()`, `analyzeLongAudio()`, and `streamLongAudio()` are also available directly on `NganEngine` (with automatic WASM-side intermediate result caching across `analyzeActive*` calls on the active sample buffer).
 
 ## CPPS, MFCC, Mel/Bark Spectrograms, Voice Report & TD-PSOLA
 

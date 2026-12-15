@@ -19,54 +19,20 @@ fn empty_power_cepstrogram() -> @types.PowerCepstrogram {
 }
 
 ///|
-/// Compute a Praat-compatible `PowerCepstrogram` from `samples`.
+/// Compute a Praat-compatible `PowerCepstrogram` directly from an already
+/// resampled and pre-emphasized signal `data` at sampling rate `fs`.
 ///
-/// Resamples to `2 * min(maximum_frequency, fs / 2)`, applies optional
-/// first-order pre-emphasis (`pre_emphasis_from`), windows each frame
-/// with a Gaussian window spanning `6 / pitch_floor` s (effective length
-/// `3 / pitch_floor`), and computes the squared real cepstrum of the log
-/// power spectrum via forward + inverse FFT.
-pub fn power_cepstrogram(
-  samples : FixedArray[Double],
-  sample_rate~ : Double,
+/// Enables sharing the resampling + pre-emphasis front end with `formants`
+/// (or across multiple cepstrogram passes) without duplicating DSP work.
+pub fn power_cepstrogram_from_preprocessed(
+  data : FixedArray[Double],
+  fs~ : Double,
   pitch_floor~ : Double = 60.0,
   time_step~ : Double = 0.002,
-  maximum_frequency~ : Double = 5000.0,
-  pre_emphasis_from~ : Double = 50.0,
 ) -> @types.PowerCepstrogram {
-  let nx = samples.length()
-  if nx == 0 ||
-    sample_rate <= 0.0 ||
-    pitch_floor <= 0.0 ||
-    time_step <= 0.0 ||
-    maximum_frequency <= 0.0 {
-    return empty_power_cepstrogram()
-  }
-  let nyquist_in = 0.5 * sample_rate
-  let fmax = @math.dmin(maximum_frequency, nyquist_in)
-  let target_fs = 2.0 * fmax
-  let same_rate = @math.abs(sample_rate - target_fs) < 1.0e-9 * sample_rate
-  let data : FixedArray[Double] = if same_rate {
-    let copy = FixedArray::make(nx, 0.0)
-    for i in 0..<nx {
-      copy[i] = samples[i]
-    }
-    copy
-  } else {
-    @dsp.sinc_resample(samples, ratio=target_fs / sample_rate)
-  }
-  let fs = if same_rate { sample_rate } else { target_fs }
   let n = data.length()
-  if n < 4 {
+  if n < 4 || fs <= 0.0 || pitch_floor <= 0.0 || time_step <= 0.0 {
     return empty_power_cepstrogram()
-  }
-  if pre_emphasis_from > 0.0 {
-    let alpha = @math.exp(-2.0 * @math.PI * pre_emphasis_from / fs)
-    let mut i = n - 1
-    while i >= 1 {
-      data[i] -= alpha * data[i - 1]
-      i -= 1
-    }
   }
   let w_phys = 6.0 / pitch_floor
   let halfnsamp = @math.floor_int(w_phys * fs) / 2
@@ -151,6 +117,59 @@ pub fn power_cepstrogram(
     number_of_quefrency_bins: nq,
     power,
   }
+}
+
+///|
+/// Compute a Praat-compatible `PowerCepstrogram` from `samples`.
+///
+/// Resamples to `2 * min(maximum_frequency, fs / 2)`, applies optional
+/// first-order pre-emphasis (`pre_emphasis_from`), windows each frame
+/// with a Gaussian window spanning `6 / pitch_floor` s (effective length
+/// `3 / pitch_floor`), and computes the squared real cepstrum of the log
+/// power spectrum via forward + inverse FFT.
+pub fn power_cepstrogram(
+  samples : FixedArray[Double],
+  sample_rate~ : Double,
+  pitch_floor~ : Double = 60.0,
+  time_step~ : Double = 0.002,
+  maximum_frequency~ : Double = 5000.0,
+  pre_emphasis_from~ : Double = 50.0,
+) -> @types.PowerCepstrogram {
+  let nx = samples.length()
+  if nx == 0 ||
+    sample_rate <= 0.0 ||
+    pitch_floor <= 0.0 ||
+    time_step <= 0.0 ||
+    maximum_frequency <= 0.0 {
+    return empty_power_cepstrogram()
+  }
+  let nyquist_in = 0.5 * sample_rate
+  let fmax = @math.dmin(maximum_frequency, nyquist_in)
+  let target_fs = 2.0 * fmax
+  let same_rate = @math.abs(sample_rate - target_fs) < 1.0e-9 * sample_rate
+  let data : FixedArray[Double] = if same_rate {
+    let copy = FixedArray::make(nx, 0.0)
+    for i in 0..<nx {
+      copy[i] = samples[i]
+    }
+    copy
+  } else {
+    @dsp.sinc_resample(samples, ratio=target_fs / sample_rate)
+  }
+  let fs = if same_rate { sample_rate } else { target_fs }
+  let n = data.length()
+  if n < 4 {
+    return empty_power_cepstrogram()
+  }
+  if pre_emphasis_from > 0.0 {
+    let alpha = @math.exp(-2.0 * @math.PI * pre_emphasis_from / fs)
+    let mut i = n - 1
+    while i >= 1 {
+      data[i] -= alpha * data[i - 1]
+      i -= 1
+    }
+  }
+  power_cepstrogram_from_preprocessed(data, fs~, pitch_floor~, time_step~)
 }
 
 ///|
