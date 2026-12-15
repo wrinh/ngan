@@ -20,20 +20,67 @@ pub fn burg_lpc(x : FixedArray[Double], order~ : Int32) -> FixedArray[Double] {
   if order < 1 || n < order + 1 {
     return a
   }
-  // f/b are the forward/backward prediction errors of the previous stage.
-  let f : FixedArray[Double] = FixedArray::make(n, 0.0)
-  let b : FixedArray[Double] = FixedArray::make(n, 0.0)
-  for i in 0..<n {
-    f[i] = x[i]
-    b[i] = x[i]
+  // Aligned V128 forward/backward prediction error buffers:
+  // at stage m, f_v[j] = [f_{m-1}[m + 2j], f_{m-1}[m + 2j + 1]],
+  //             b_v[j] = [b_{m-1}[m - 1 + 2j], b_{m-1}[m + 2j]].
+  let mut len = n - 1
+  let mut pairs = len / 2
+  let zero_v = @simd.f64x2_splat(0.0)
+  let f_v : FixedArray[V128] = FixedArray::make(pairs, zero_v)
+  let b_v : FixedArray[V128] = FixedArray::make(pairs, zero_v)
+  for j in 0..<pairs {
+    let i0 = 2 * j
+    f_v[j] = @simd.f64x2_replace_lane(
+      @simd.f64x2_splat(x[i0 + 1]),
+      x[i0 + 2],
+      1,
+    )
+    b_v[j] = @simd.f64x2_replace_lane(@simd.f64x2_splat(x[i0]), x[i0 + 1], 1)
   }
+  let mut f_tail = if (len & 1) == 1 { x[n - 1] } else { 0.0 }
+  let mut b_tail = if (len & 1) == 1 { x[n - 2] } else { 0.0 }
   let prev : FixedArray[Double] = FixedArray::make(order + 1, 0.0)
   for m in 1..<=order {
-    let mut num = 0.0
-    let mut den = 0.0
-    for i in m..<n {
-      num += f[i] * b[i - 1]
-      den += f[i] * f[i] + b[i - 1] * b[i - 1]
+    let mut num0 = zero_v
+    let mut num1 = zero_v
+    let mut den0 = zero_v
+    let mut den1 = zero_v
+    let mut j = 0
+    while j + 1 < pairs {
+      let f0 = f_v[j]
+      let b0 = b_v[j]
+      let f1 = f_v[j + 1]
+      let b1 = b_v[j + 1]
+      num0 = @simd.f64x2_add(num0, @simd.f64x2_mul(f0, b0))
+      den0 = @simd.f64x2_add(
+        den0,
+        @simd.f64x2_add(@simd.f64x2_mul(f0, f0), @simd.f64x2_mul(b0, b0)),
+      )
+      num1 = @simd.f64x2_add(num1, @simd.f64x2_mul(f1, b1))
+      den1 = @simd.f64x2_add(
+        den1,
+        @simd.f64x2_add(@simd.f64x2_mul(f1, f1), @simd.f64x2_mul(b1, b1)),
+      )
+      j += 2
+    }
+    if j < pairs {
+      let f0 = f_v[j]
+      let b0 = b_v[j]
+      num0 = @simd.f64x2_add(num0, @simd.f64x2_mul(f0, b0))
+      den0 = @simd.f64x2_add(
+        den0,
+        @simd.f64x2_add(@simd.f64x2_mul(f0, f0), @simd.f64x2_mul(b0, b0)),
+      )
+    }
+    let num_v = @simd.f64x2_add(num0, num1)
+    let den_v = @simd.f64x2_add(den0, den1)
+    let mut num = @simd.f64x2_extract_lane(num_v, 0) +
+      @simd.f64x2_extract_lane(num_v, 1)
+    let mut den = @simd.f64x2_extract_lane(den_v, 0) +
+      @simd.f64x2_extract_lane(den_v, 1)
+    if (len & 1) == 1 {
+      num += f_tail * b_tail
+      den += f_tail * f_tail + b_tail * b_tail
     }
     let mut k = 0.0
     if den > 1.0e-300 {
@@ -53,15 +100,38 @@ pub fn burg_lpc(x : FixedArray[Double], order~ : Int32) -> FixedArray[Double] {
       a[i] = prev[i] - k * prev[m - i]
     }
     a[m] = -k
-    // f_m[i] = f[i] - k b[i-1]; b_m[i] = b[i-1] - k f[i]. The old b[i-1]
-    // must be carried across iterations because b is updated in place.
-    let mut bi_prev = b[m - 1]
-    for i in m..<n {
-      let fi = f[i]
-      let b_old_i = b[i]
-      f[i] = fi - k * bi_prev
-      b[i] = bi_prev - k * fi
-      bi_prev = b_old_i
+    // Skip final-stage f/b update when m == order.
+    if m < order {
+      let kv = @simd.f64x2_splat(k)
+      let f0 = f_v[0]
+      let b0 = b_v[0]
+      let mut prev_fn = @simd.f64x2_sub(f0, @simd.f64x2_mul(kv, b0))
+      b_v[0] = @simd.f64x2_sub(b0, @simd.f64x2_mul(kv, f0))
+      for idx in 1..<pairs {
+        let fj = f_v[idx]
+        let bj = b_v[idx]
+        let cur_fn = @simd.f64x2_sub(fj, @simd.f64x2_mul(kv, bj))
+        b_v[idx] = @simd.f64x2_sub(bj, @simd.f64x2_mul(kv, fj))
+        f_v[idx - 1] = @simd.i8x16_shuffle(
+          prev_fn, cur_fn, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21,
+          22, 23,
+        )
+        prev_fn = cur_fn
+      }
+      if (len & 1) == 1 {
+        let fn_tail = f_tail - k * b_tail
+        f_v[pairs - 1] = @simd.f64x2_replace_lane(
+          @simd.f64x2_splat(@simd.f64x2_extract_lane(prev_fn, 1)),
+          fn_tail,
+          1,
+        )
+        len -= 1
+      } else {
+        f_tail = @simd.f64x2_extract_lane(prev_fn, 1)
+        b_tail = @simd.f64x2_extract_lane(b_v[pairs - 1], 0)
+        len -= 1
+        pairs -= 1
+      }
     }
   }
   a

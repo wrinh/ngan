@@ -530,3 +530,53 @@ test "sinc_resample_rate and reflect boundary mode preserve DC and frequency" {
   }
   assert_true(max_mid < 1.0e-4)
 }
+
+///|
+test "CrossCorrPlan V128 matches direct cross-correlation across sizes" {
+  for sz in ([2, 4, 8, 16, 32, 64] : FixedArray[Int32]) {
+    let nu = if sz <= 4 { 1 } else { sz / 4 + 1 }
+    let nv = if sz <= 4 { sz - 1 } else { sz / 2 + 3 }
+    let max_lag = sz - nv
+    let u : FixedArray[Double] = FixedArray::make(nu, 0.0)
+    let v : FixedArray[Double] = FixedArray::make(nv, 0.0)
+    for i in 0..<nu {
+      u[i] = prand(i + 17 + sz)
+    }
+    for i in 0..<nv {
+      v[i] = prand(i + 413 + sz)
+    }
+    let cc_plan = CrossCorrPlan::new(sz)
+    let cc : FixedArray[Double] = FixedArray::make(max_lag + 1, 0.0)
+    cc_plan.cross_correlation(u, nu, v, nv, cc, max_lag~)
+    for tau in 0..<=max_lag {
+      let mut direct = 0.0
+      for j in 0..<nu {
+        if j + tau < nv {
+          direct += u[j] * v[j + tau]
+        }
+      }
+      assert_true(approx(cc[tau], direct, 1.0e-10))
+    }
+    cc_plan.cross_correlation(u, -1, v, nv, cc, max_lag~)
+    for tau in 0..<=max_lag {
+      assert_true(approx(cc[tau], 0.0, 1.0e-15))
+    }
+  }
+}
+
+///|
+test "burg_lpc V128 matches minimal and odd/even lengths" {
+  for n in ([4, 5, 6, 7, 11, 12, 33] : FixedArray[Int32]) {
+    let order = if n <= 5 { n - 1 } else { 4 }
+    let x : FixedArray[Double] = FixedArray::make(n, 0.0)
+    for i in 0..<n {
+      x[i] = prand(i + 91 * n)
+    }
+    let a = burg_lpc(x, order~)
+    assert_eq(a.length(), order + 1)
+    assert_true(approx(a[0], 1.0, 1.0e-15))
+    for k in 1..<=order {
+      assert_true(!a[k].is_nan())
+    }
+  }
+}

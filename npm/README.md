@@ -10,7 +10,7 @@ Praat-compatible acoustic analysis & TD-PSOLA synthesis engine (`To Intensity...
 
 Includes out-of-the-box TypeScript types, a **Web Worker Pool** (`createNganWorkerPool` / `createNganWorker`), **automatic intermediate result reuse** across combined analyses (`analyze` / `analyzeAll` / `analyzeLongAudio`), **overlap-save chunked & streaming long-audio analysis** (`analyzeLongAudio` / `streamLongAudio` + `onProgress`), a Web Audio API decoding/resampling bridge (`decodeAudio`), and real-time microphone streaming powered by an `AudioWorklet` + WASM-side O(1) circular ring buffer.
 
-> **Browser / Runtime requirements**: WebAssembly GC with `wasm:js-string` builtins (Chrome 130+, Firefox 134+, Safari 18.4+, or Node.js 22+).
+> **Browser / Runtime requirements**: WebAssembly GC + standard 128-bit WebAssembly SIMD (`f64x2`) + `wasm:js-string` builtins (Chrome 130+, Firefox 134+, Safari 18.4+, or Node.js 22+).
 
 ## Installation
 
@@ -162,6 +162,15 @@ const mic = await ngan.startMicrophoneStream({
 const snapshot = mic.session.analyzeRecentHistory(3.0, { spectrogram: true });
 await mic.stop();
 ```
+
+## Browser Performance (Microsoft Edge 159, V8 WasmGC + SIMD)
+
+Measured on 5.0 s / 16 kHz mono speech (`speech_5s.wav`, `ngan.wasm` = `219.16 KiB` vs `praat-wasm` = `23.52 MiB`, **109.9× smaller**):
+
+- **Cold load + init**: `6.60 ms` vs `praat-wasm` `173.00 ms` (**26.2× faster**).
+- **30 s Worker Pool `analyzeLongAudio`** (Intensity + Pitch AC + Formants): `52.10–52.30 ms` (**573.6×–575.8× faster than real time**, RTF `0.00174`).
+- **Combined 8-analyzer `analyze()` reuse**: `302.80 ms` vs `456.30 ms` separate calls (**1.51× faster**).
+- **Single-threaded speed vs `praat-wasm` v6.4.6200**: **2.45×–83.95× faster** across all 13 analyzers (`Intensity` `1.10 ms`, `Pitch AC` `6.60 ms`, `Formants` `9.10 ms`, `Spectrogram` `4.00 ms`, `MFCC` `2.65 ms`, `TD-PSOLA` `9.30 ms`).
 
 ## License
 

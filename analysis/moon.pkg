@@ -1,5 +1,12 @@
 import {
+  "moonbitlang/core/simd",
   "wrinh/ngan/dsp",
   "wrinh/ngan/math",
   "wrinh/ngan/types",
 }
+
+warnings = "-alert_experimental"
+
+options(
+  "allow-experimental-packages": [ "moonbitlang/core/simd" ],
+)

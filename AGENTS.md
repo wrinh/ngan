@@ -24,7 +24,7 @@ Derived from Praat's GPL-3+ C++ sources → **the whole repo is GPL-3.0-or-later
 
 ```bash
 moon check --target all   # typecheck (also catches wasm-gc-only issues)
-moon test                 # 70 tests; README.mbt.md doc blocks are tests
+moon test                 # 75 tests; README.mbt.md doc blocks are tests
 moon test -u              # update inspect snapshots after intended changes
 moon fmt && moon info     # format; regenerate *.mbti (commit mbti diffs)
 moon run cmd/main         # CLI demo
@@ -61,4 +61,7 @@ moon build --target wasm-gc --release   # artifact in _build/.../web/web.wasm
   - `PitchCand` precomputes `log2_freq`; `solve_viterbi_pitch` takes an $O(N \cdot C)$ direct scan when transition costs are zero (`harmonicity_ac`/`cc`).
 - **Cepstral smoothing (`analysis/cepstrum.mbt`)**: `smooth_cepstral_grid` must stay subtraction-free (direct loop for small windows, van Herk / Gil-Werman block prefix+suffix sums for large windows); cumulative prefix-sum subtraction suffers catastrophic cancellation near large `q = 0` DC spikes.
 - **Resampling & PSOLA (`dsp/resample.mbt`, `analysis/psola.mbt`)**: `sinc_resample` / `sinc_resample_rate` default to `beta = 10.0, rolloff = 0.94` (pass `beta=12.0, rolloff=1.0` if matching legacy cutoff/stopband) and use a transposed phase-contiguous polyphase LUT (`p_tab[ph][k]`, even-symmetry half-table, adaptive `subdiv` in `[32, 1024]`) with full-support normalization; `ola_hanning_grain` uses trig rotation recurrence and an interior bounds-free loop.
-- **Benchmarking**: Post-optimization Headless Microsoft Edge 158 (V8 WasmGC) benchmarks on `speech_5s.wav` / `vowel_1_5s.wav` / `long_30s.wav` are recorded in `README.mbt.md` and `README.zh-CN.md` (`1.81×–69.35×` faster than `praat-wasm` v6.4.6200 across all 13 analyzers, `154.08×` real-time on 30 s Worker `analyzeLongAudio`).
+- **SIMD vectorization (`moonbitlang/core/simd`, `dsp/`, `analysis/pitch.mbt`)**:
+  - Uses standard 128-bit Wasm SIMD (`f64x2.*`, `i8x16.shuffle`) with `FixedArray[V128]` (lowers to WasmGC `(array (mut v128))`); never use `v128_load(FixedArray[Byte], ...)` (scalar fallback on WasmGC) or Relaxed SIMD (`f64x2_relaxed_madd`). Inline `i8x16_shuffle` and `f64x2_splat + f64x2_replace_lane` directly in hot loops (`moonc` does not inline helper wrappers).
+  - `FftPlan` / `RealFftPlan` / `CrossCorrPlan` use SoA 2-wide `FixedArray[V128]` with in-place `V128` bit-reversal; `sinc_resample` pre-packs even/odd `FixedArray[V128]` views; `burg_lpc` uses aligned `FixedArray[V128]` with `i8x16_shuffle`; `interp_lag` runs 2-wide step-2 Chebyshev recurrence + `f64x2_div`.
+- **Benchmarking**: Headless Microsoft Edge 159 (V8 WasmGC + SIMD) v0.4.0 benchmarks on `speech_5s.wav` / `vowel_1_5s.wav` / `long_30s.wav` are recorded in `README.mbt.md`, `README.md`, `README.zh-CN.md`, and `npm/README.md` (`2.45×–83.95×` faster than `praat-wasm` v6.4.6200 across all 13 analyzers, beats native Praat 7.0 on 6 commands, `573.6×–575.8×` real-time on 30 s Worker Pool `analyzeLongAudio`).

@@ -54,6 +54,8 @@ fn interp_lag(
   let n_max_d = n_max.to_double()
   let scale = 0.5 * @math.sin(@math.PI * l) / @math.PI
   let mut acc = 0.0
+  let one_v = @simd.f64x2_splat(1.0)
+  let two_v = @simd.f64x2_splat(2.0)
   // Left side: samples nl, nl-1, ..., nl+1-N at distance d = l + n - 1.
   let step_l = @math.PI / (l + n_max_d)
   let two_cs = 2.0 * @math.cos(step_l)
@@ -64,16 +66,46 @@ fn interp_lag(
     let n_pos = if n_max < nl + 1 { n_max } else { nl + 1 }
     let mut idx = nl
     let pairs = n_pos / 2
-    for _ in 0..<pairs {
-      let a = r[idx] * (1.0 + c_cur)
-      let c2 = two_cs * c_next - c_cur
-      let b = r[idx - 1] * (1.0 + c_next)
-      let d1 = d + 1.0
-      acc += (a * d1 - b * d) / (d * d1)
-      c_cur = c2
-      c_next = two_cs * c2 - c_next
-      idx -= 2
-      d += 2.0
+    if pairs > 0 {
+      let two_cs2 = @simd.f64x2_splat(two_cs * two_cs - 2.0)
+      let c2_init = two_cs * c_next - c_cur
+      let c3_init = two_cs * c2_init - c_next
+      let mut c_v0 = @simd.f64x2_replace_lane(
+        @simd.f64x2_splat(c_cur),
+        c_next,
+        1,
+      )
+      let mut c_v1 = @simd.f64x2_replace_lane(
+        @simd.f64x2_splat(c2_init),
+        c3_init,
+        1,
+      )
+      let mut d_v = @simd.f64x2_replace_lane(@simd.f64x2_splat(d), d + 1.0, 1)
+      let mut acc_v = @simd.f64x2_splat(0.0)
+      for _ in 0..<pairs {
+        let rv = @simd.f64x2_replace_lane(
+          @simd.f64x2_splat(r[idx]),
+          r[idx - 1],
+          1,
+        )
+        acc_v = @simd.f64x2_add(
+          acc_v,
+          @simd.f64x2_div(
+            @simd.f64x2_mul(rv, @simd.f64x2_add(one_v, c_v0)),
+            d_v,
+          ),
+        )
+        let c_v2 = @simd.f64x2_sub(@simd.f64x2_mul(two_cs2, c_v1), c_v0)
+        c_v0 = c_v1
+        c_v1 = c_v2
+        d_v = @simd.f64x2_add(d_v, two_v)
+        idx -= 2
+      }
+      acc += @simd.f64x2_extract_lane(acc_v, 0) -
+        @simd.f64x2_extract_lane(acc_v, 1)
+      c_cur = @simd.f64x2_extract_lane(c_v0, 0)
+      c_next = @simd.f64x2_extract_lane(c_v0, 1)
+      d = @simd.f64x2_extract_lane(d_v, 0)
     }
     let mut sign = 1.0
     if n_pos % 2 == 1 {
@@ -124,16 +156,45 @@ fn interp_lag(
     let n_right = if n_max < avail { n_max } else { avail }
     let mut idx = nl + 1
     let pairs = n_right / 2
-    for _ in 0..<pairs {
-      let a = r[idx] * (1.0 + c_cur)
-      let c2 = two_csr * c_next - c_cur
-      let b = r[idx + 1] * (1.0 + c_next)
-      let d1 = d + 1.0
-      acc += (a * d1 - b * d) / (d * d1)
-      c_cur = c2
-      c_next = two_csr * c2 - c_next
-      idx += 2
-      d += 2.0
+    if pairs > 0 {
+      let two_csr2 = @simd.f64x2_splat(two_csr * two_csr - 2.0)
+      let c2_init = two_csr * c_next - c_cur
+      let c3_init = two_csr * c2_init - c_next
+      let mut c_v0 = @simd.f64x2_replace_lane(
+        @simd.f64x2_splat(c_cur),
+        c_next,
+        1,
+      )
+      let mut c_v1 = @simd.f64x2_replace_lane(
+        @simd.f64x2_splat(c2_init),
+        c3_init,
+        1,
+      )
+      let mut d_v = @simd.f64x2_replace_lane(@simd.f64x2_splat(d), d + 1.0, 1)
+      let mut acc_v = @simd.f64x2_splat(0.0)
+      for _ in 0..<pairs {
+        let rv = @simd.f64x2_replace_lane(
+          @simd.f64x2_splat(r[idx]),
+          r[idx + 1],
+          1,
+        )
+        acc_v = @simd.f64x2_add(
+          acc_v,
+          @simd.f64x2_div(
+            @simd.f64x2_mul(rv, @simd.f64x2_add(one_v, c_v0)),
+            d_v,
+          ),
+        )
+        let c_v2 = @simd.f64x2_sub(@simd.f64x2_mul(two_csr2, c_v1), c_v0)
+        c_v0 = c_v1
+        c_v1 = c_v2
+        d_v = @simd.f64x2_add(d_v, two_v)
+        idx += 2
+      }
+      acc += @simd.f64x2_extract_lane(acc_v, 0) -
+        @simd.f64x2_extract_lane(acc_v, 1)
+      c_cur = @simd.f64x2_extract_lane(c_v0, 0)
+      d = @simd.f64x2_extract_lane(d_v, 0)
     }
     if n_right % 2 == 1 {
       acc += r[idx] * (1.0 + c_cur) / d

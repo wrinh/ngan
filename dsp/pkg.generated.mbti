@@ -25,12 +25,32 @@ pub fn sinc_resample_rate(FixedArray[Double], fs_in~ : Int32, fs_out~ : Int32, b
 // Errors
 
 // Types and methods
+pub struct CrossCorrPlan {
+  n : Int32
+  plan : FftPlan
+  half_plan : FftPlan?
+  cos_u : FixedArray[Double]
+  sin_u : FixedArray[Double]
+  cos_u_v : FixedArray[V128]
+  sin_u_v : FixedArray[V128]
+  re_v : FixedArray[V128]
+  im_v : FixedArray[V128]
+  re_s : FixedArray[Double]
+  im_s : FixedArray[Double]
+}
+pub fn CrossCorrPlan::cross_correlation(Self, FixedArray[Double], Int32, FixedArray[Double], Int32, FixedArray[Double], max_lag~ : Int32) -> Unit
+pub fn CrossCorrPlan::new(Int32) -> Self
+
 pub struct FftPlan {
   n : Int32
   bits : Int32
   swap_a : FixedArray[Int32]
   swap_b : FixedArray[Int32]
   tw_r4 : FixedArray[Double]
+  v_self : FixedArray[Int32]
+  v_swap_a : FixedArray[Int32]
+  v_swap_b : FixedArray[Int32]
+  tw_r4_v : FixedArray[V128]
   half_plan : FftPlan?
   cos_u : FixedArray[Double]
   sin_u : FixedArray[Double]
@@ -44,6 +64,10 @@ pub struct RealFftPlan {
   half_plan : FftPlan
   cos_u : FixedArray[Double]
   sin_u : FixedArray[Double]
+  cos_u_v : FixedArray[V128]
+  sin_u_v : FixedArray[V128]
+  buf_re_v : FixedArray[V128]
+  buf_im_v : FixedArray[V128]
   buf_re : FixedArray[Double]
   buf_im : FixedArray[Double]
 }

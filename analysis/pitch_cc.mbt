@@ -88,9 +88,7 @@ fn pitch_cc_core(
     return { t1, dt, frames, }
   }
   let nfft = @dsp.next_pow2(m_len)
-  let plan = @dsp.FftPlan::new(nfft)
-  let fft_re : FixedArray[Double] = FixedArray::make(nfft, 0.0)
-  let fft_im : FixedArray[Double] = FixedArray::make(nfft, 0.0)
+  let cc_plan = @dsp.CrossCorrPlan::new(nfft)
   let u : FixedArray[Double] = FixedArray::make(n_tpl, 0.0)
   let v : FixedArray[Double] = FixedArray::make(m_len, 0.0)
   let sq : FixedArray[Double] = FixedArray::make(m_len + 1, 0.0)
@@ -175,17 +173,7 @@ fn pitch_cc_core(
     for k in 0..<n_tpl {
       u[k] = v[k]
     }
-    @dsp.cross_correlation_fft_buf(
-      plan,
-      u,
-      n_tpl,
-      v,
-      m_len,
-      cc,
-      max_lag=max_r_lag,
-      fft_re,
-      fft_im,
-    )
+    cc_plan.cross_correlation(u, n_tpl, v, m_len, cc, max_lag=max_r_lag)
     rx[0] = 1.0
     let e_u = sq[n_tpl]
     if e_u > 1.0e-300 {

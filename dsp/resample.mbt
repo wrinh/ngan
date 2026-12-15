@@ -57,6 +57,43 @@ fn reflect_index(idx : Int32, n : Int32) -> Int32 {
 }
 
 ///|
+fn pack_even_odd_v128(
+  x : FixedArray[Double],
+  nx : Int32,
+) -> (FixedArray[V128], FixedArray[V128]) {
+  let zero = @simd.f64x2_splat(0.0)
+  let n_even = nx / 2 + 1
+  let n_odd = nx / 2 + 1
+  let x_even : FixedArray[V128] = FixedArray::make(n_even, zero)
+  let x_odd : FixedArray[V128] = FixedArray::make(n_odd, zero)
+  let full_even = nx / 2
+  for j in 0..<full_even {
+    let i = 2 * j
+    x_even[j] = @simd.f64x2_replace_lane(@simd.f64x2_splat(x[i]), x[i + 1], 1)
+  }
+  if (nx & 1) == 1 {
+    x_even[full_even] = @simd.f64x2_replace_lane(
+      @simd.f64x2_splat(x[nx - 1]),
+      0.0,
+      1,
+    )
+  }
+  let full_odd = if nx > 1 { (nx - 1) / 2 } else { 0 }
+  for j in 0..<full_odd {
+    let i = 2 * j + 1
+    x_odd[j] = @simd.f64x2_replace_lane(@simd.f64x2_splat(x[i]), x[i + 1], 1)
+  }
+  if nx >= 2 && (nx & 1) == 0 {
+    x_odd[full_odd] = @simd.f64x2_replace_lane(
+      @simd.f64x2_splat(x[nx - 1]),
+      0.0,
+      1,
+    )
+  }
+  (x_even, x_odd)
+}
+
+///|
 fn copy_samples(x : FixedArray[Double]) -> FixedArray[Double] {
   let nx = x.length()
   let y = FixedArray::make(nx, 0.0)
@@ -141,6 +178,12 @@ fn resample_core(
     let stride = @math.ceil(2.0 * l).to_int() + 2
     if period.to_double() * stride.to_double() <= max_poly_elems {
       let weights : FixedArray[Double] = FixedArray::make(period * stride, 0.0)
+      let v_stride = (stride + 1) / 2
+      let zero_v = @simd.f64x2_splat(0.0)
+      let weights_v : FixedArray[V128] = FixedArray::make(
+        period * v_stride,
+        zero_v,
+      )
       let lo_offs : FixedArray[Int32] = FixedArray::make(period, 0)
       let counts : FixedArray[Int32] = FixedArray::make(period, 0)
       let step_q_d = step_q.to_double()
@@ -166,7 +209,16 @@ fn resample_core(
             weights[row + k] = weights[row + k] * inv_sum
           }
         }
+        let v_row = ph * v_stride
+        let v_pairs = cnt / 2
+        for k in 0..<v_pairs {
+          weights_v[v_row + k] = f64x2_pair(
+            weights[row + 2 * k],
+            weights[row + 2 * k + 1],
+          )
+        }
       }
+      let (x_even, x_odd) = pack_even_odd_v128(x, nx)
       let mut ph = 0
       let mut block_base = 0
       for j in 0..<ny {
@@ -175,8 +227,35 @@ fn resample_core(
         let row = ph * stride
         let mut acc = 0.0
         if base >= 0 && base + cnt <= nx {
-          for k in 0..<cnt {
-            acc += x[base + k] * weights[row + k]
+          let xv = if (base & 1) == 0 { x_even } else { x_odd }
+          let v_base = base >> 1
+          let v_row = ph * v_stride
+          let v_pairs = cnt / 2
+          let mut acc0 = zero_v
+          let mut acc1 = zero_v
+          let mut k = 0
+          while k + 1 < v_pairs {
+            acc0 = @simd.f64x2_add(
+              acc0,
+              @simd.f64x2_mul(xv[v_base + k], weights_v[v_row + k]),
+            )
+            acc1 = @simd.f64x2_add(
+              acc1,
+              @simd.f64x2_mul(xv[v_base + k + 1], weights_v[v_row + k + 1]),
+            )
+            k += 2
+          }
+          if k < v_pairs {
+            acc0 = @simd.f64x2_add(
+              acc0,
+              @simd.f64x2_mul(xv[v_base + k], weights_v[v_row + k]),
+            )
+          }
+          let acc_v = @simd.f64x2_add(acc0, acc1)
+          acc = @simd.f64x2_extract_lane(acc_v, 0) +
+            @simd.f64x2_extract_lane(acc_v, 1)
+          if (cnt & 1) == 1 {
+            acc += x[base + cnt - 1] * weights[row + cnt - 1]
           }
         } else if reflect {
           for k in 0..<cnt {
@@ -223,6 +302,12 @@ fn resample_core(
         (subdiv + 1) * taps,
         0.0,
       )
+      let v_taps = half + 1
+      let zero_v = @simd.f64x2_splat(0.0)
+      let p_tab_v : FixedArray[V128] = FixedArray::make(
+        (subdiv + 1) * v_taps,
+        zero_v,
+      )
       let half_subdiv = subdiv / 2
       for ph in 0..<=half_subdiv {
         let f = ph.to_double() / subdiv_d
@@ -240,14 +325,29 @@ fn resample_core(
             p_tab[row + k] = p_tab[row + k] * inv_sum
           }
         }
+        let v_row = ph * v_taps
+        for k in 0..<v_taps {
+          p_tab_v[v_row + k] = f64x2_pair(
+            p_tab[row + 2 * k],
+            p_tab[row + 2 * k + 1],
+          )
+        }
         let mirror_ph = subdiv - ph
         if mirror_ph != ph {
           let mrow = mirror_ph * taps
           for k in 0..<taps {
             p_tab[mrow + (taps - 1 - k)] = p_tab[row + k]
           }
+          let mv_row = mirror_ph * v_taps
+          for k in 0..<v_taps {
+            p_tab_v[mv_row + k] = f64x2_pair(
+              p_tab[mrow + 2 * k],
+              p_tab[mrow + 2 * k + 1],
+            )
+          }
         }
       }
+      let (x_even, x_odd) = pack_even_odd_v128(x, nx)
       for j in 0..<ny {
         let t = j.to_double() * inv
         let base_i = @math.floor(t).to_int()
@@ -266,11 +366,53 @@ fn resample_core(
         let mut acc0 = 0.0
         let mut acc1 = 0.0
         if base >= 0 && base + taps <= nx {
-          for k in 0..<taps {
-            let xv = x[base + k]
-            acc0 += xv * p_tab[row0 + k]
-            acc1 += xv * p_tab[row1 + k]
+          let xv = if (base & 1) == 0 { x_even } else { x_odd }
+          let v_base = base >> 1
+          let v_row0 = ph * v_taps
+          let v_row1 = (ph + 1) * v_taps
+          let mut a0_0 = zero_v
+          let mut a0_1 = zero_v
+          let mut a1_0 = zero_v
+          let mut a1_1 = zero_v
+          let mut k = 0
+          while k + 1 < v_taps {
+            let x0 = xv[v_base + k]
+            let x1 = xv[v_base + k + 1]
+            a0_0 = @simd.f64x2_add(
+              a0_0,
+              @simd.f64x2_mul(x0, p_tab_v[v_row0 + k]),
+            )
+            a1_0 = @simd.f64x2_add(
+              a1_0,
+              @simd.f64x2_mul(x0, p_tab_v[v_row1 + k]),
+            )
+            a0_1 = @simd.f64x2_add(
+              a0_1,
+              @simd.f64x2_mul(x1, p_tab_v[v_row0 + k + 1]),
+            )
+            a1_1 = @simd.f64x2_add(
+              a1_1,
+              @simd.f64x2_mul(x1, p_tab_v[v_row1 + k + 1]),
+            )
+            k += 2
           }
+          if k < v_taps {
+            let x0 = xv[v_base + k]
+            a0_0 = @simd.f64x2_add(
+              a0_0,
+              @simd.f64x2_mul(x0, p_tab_v[v_row0 + k]),
+            )
+            a1_0 = @simd.f64x2_add(
+              a1_0,
+              @simd.f64x2_mul(x0, p_tab_v[v_row1 + k]),
+            )
+          }
+          let s0 = @simd.f64x2_add(a0_0, a0_1)
+          let s1 = @simd.f64x2_add(a1_0, a1_1)
+          acc0 = @simd.f64x2_extract_lane(s0, 0) +
+            @simd.f64x2_extract_lane(s0, 1)
+          acc1 = @simd.f64x2_extract_lane(s1, 0) +
+            @simd.f64x2_extract_lane(s1, 1)
         } else if reflect {
           for k in 0..<taps {
             let xv = x[reflect_index(base + k, nx)]
