@@ -113,6 +113,9 @@ fn resample_core(
   zero_crossings : Int32,
   rolloff : Double,
   reflect : Bool,
+  input_start~ : Double = 0.0,
+  output_start~ : Double = 0.0,
+  total_output~ : Double = 0.0,
 ) -> FixedArray[Double] {
   let nx = x.length()
   if nx == 0 || !(ratio > 0.0) {
@@ -121,12 +124,24 @@ fn resample_core(
   if ratio == 1.0 {
     return copy_samples(x)
   }
-  let ny_d_raw = nx.to_double() * ratio
+  // Round the absolute endpoints. Rounding the local length independently
+  // can drop the final sample of a slice.
+  let ny_d_raw = (input_start + nx.to_double()) * ratio - output_start
   if !(ny_d_raw > 0.0) || !(ny_d_raw < 2147483647.0) {
     return FixedArray::make(0, 0.0)
   }
   let ny_raw = @math.floor(ny_d_raw + 0.5).to_int()
+  if total_output > 0.0 && ny_raw == 0 {
+    // A tiny slice may contain no output samples on the recording grid.
+    return FixedArray::make(0, 0.0)
+  }
   let ny = if ny_raw < 1 { 1 } else { ny_raw }
+  // Even a short tail must use the same kernel as the whole recording.
+  let plan_length = if total_output > 0.0 {
+    total_output
+  } else {
+    ny.to_double()
+  }
   let y : FixedArray[Double] = FixedArray::make(ny, 0.0)
   let r_eff = if !(rolloff > 0.0) {
     0.94
@@ -150,7 +165,7 @@ fn resample_core(
   // Fast path 1: exact rational polyphase filter when inv = q / p with small p.
   let mut period = 0
   let mut step_q = 0
-  let max_p = if ny / 2 < 256 { ny / 2 } else { 256 }
+  let max_p = if plan_length < 512.0 { plan_length.to_int() / 2 } else { 256 }
   if l <= 1.0e6 && max_p >= 1 {
     if exact_p > 0 && exact_q > 0 {
       if exact_p <= max_p {
@@ -158,7 +173,6 @@ fn resample_core(
         step_q = exact_q
       }
     } else {
-      let ny_d = ny.to_double()
       for p in 1..<=max_p {
         let prod = p.to_double() * inv
         let q = @math.floor(prod + 0.5)
@@ -166,7 +180,7 @@ fn resample_core(
         if q >= 1.0 &&
           q < 1.0e8 &&
           err < 1.0e-11 &&
-          err * (ny_d / p.to_double()) < 1.0e-7 {
+          err * (plan_length / p.to_double()) < 1.0e-7 {
           period = p
           step_q = q.to_int()
           break
@@ -219,8 +233,9 @@ fn resample_core(
         }
       }
       let (x_even, x_odd) = pack_even_odd_v128(x, nx)
-      let mut ph = 0
-      let mut block_base = 0
+      let block = @math.floor(output_start / period_d)
+      let mut ph = (output_start - block * period_d).to_int()
+      let mut block_base = (block * step_q_d - input_start).to_int()
       for j in 0..<ny {
         let base = block_base + lo_offs[ph]
         let cnt = counts[ph]
@@ -296,7 +311,7 @@ fn resample_core(
     let half = @math.floor(l).to_int()
     let taps = 2 * half + 2
     let table_elems = (subdiv + 1).to_double() * taps.to_double()
-    if ny >= subdiv && table_elems <= 524288.0 {
+    if plan_length >= subdiv.to_double() && table_elems <= 524288.0 {
       let subdiv_d = subdiv.to_double()
       let p_tab : FixedArray[Double] = FixedArray::make(
         (subdiv + 1) * taps,
@@ -349,7 +364,7 @@ fn resample_core(
       }
       let (x_even, x_odd) = pack_even_odd_v128(x, nx)
       for j in 0..<ny {
-        let t = j.to_double() * inv
+        let t = (output_start + j.to_double()) * inv - input_start
         let base_i = @math.floor(t).to_int()
         let frac_t = t - base_i.to_double()
         let pos = frac_t * subdiv_d
@@ -435,7 +450,7 @@ fn resample_core(
   }
   // Small-output / extreme-ratio direct fallback.
   for j in 0..<ny {
-    let t = j.to_double() * inv
+    let t = (output_start + j.to_double()) * inv - input_start
     let lo_full = @math.ceil(t - l).to_int()
     let hi_full = @math.floor(t + l).to_int()
     let mut acc = 0.0
@@ -490,6 +505,37 @@ pub fn sinc_resample(
   reflect~ : Bool = false,
 ) -> FixedArray[Double] {
   resample_core(x, ratio, 0, 0, beta, zero_crossings, rolloff, reflect)
+}
+
+///|
+/// Resample a padded slice on the original recording's sample grid.
+/// Both the slice offset and the full duration are in seconds. The first
+/// output sample has recording index `round(offset * fs_out)`.
+pub fn sinc_resample_slice(
+  x : FixedArray[Double],
+  fs_in~ : Double,
+  fs_out~ : Double,
+  offset~ : Double,
+  duration~ : Double,
+) -> FixedArray[Double] {
+  if fs_in <= 0.0 || fs_out <= 0.0 {
+    return FixedArray::make(0, 0.0)
+  }
+  let ratio = fs_out / fs_in
+  let total = @math.floor(duration * fs_in + 0.5)
+  resample_core(
+    x,
+    ratio,
+    0,
+    0,
+    10.0,
+    32,
+    0.94,
+    false,
+    input_start=@math.floor(offset * fs_in + 0.5),
+    output_start=@math.floor(offset * fs_out + 0.5),
+    total_output=@math.floor(total * ratio + 0.5),
+  )
 }
 
 ///|

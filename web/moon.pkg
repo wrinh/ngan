@@ -10,6 +10,7 @@ options(
       "exports": [
         "analyze_csv",
         "alloc_samples",
+        "begin_chunk",
         "set_sample",
         "get_sample",
         "samples_len",

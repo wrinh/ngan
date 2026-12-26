@@ -207,6 +207,18 @@ test "pitch_filtered_ac tracks 220 Hz sine and harmonic complex and rejects sile
   assert_true(approx(m, 220.0, 0.5))
 
   let pt_acc = pitch_filtered_ac(x, sample_rate=fs, very_accurate=true)
+  assert_true(approx(pt_acc.dt, 0.015, 1.0e-12))
+  assert_eq(pt_acc.frames.length(), 59)
+  let short = pitch_filtered_ac(
+    sine_fa(3200, fs, 220.0, 1.0, 0.0),
+    sample_rate=fs,
+    very_accurate=true,
+  )
+  assert_eq(short.frames.length(), 6)
+  let ctx = AnalysisContext::new(x, sample_rate=fs)
+  let _ = ctx.pitch_filtered_ac(very_accurate=true)
+  let explicit = ctx.pitch_filtered_ac(very_accurate=true, time_step=0.03)
+  assert_true(approx(explicit.dt, 0.03, 1.0e-12))
   guard pt_acc.mean() is Some(m_acc) else {
     fail("expected voiced very_accurate filtered_ac pitch")
   }

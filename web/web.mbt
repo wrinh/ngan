@@ -55,6 +55,18 @@ pub fn clear_analysis_cache() -> Unit {
 }
 
 ///|
+/// Bind the active samples to the full recording grid for overlap-save analysis.
+/// The next sample upload invalidates this context as usual.
+pub fn begin_chunk(fs : Double, offset : Double, duration : Double) -> Unit {
+  state.cache = Some(
+    @ngan.AnalysisContext::new(state.samples, sample_rate=fs, span={
+      offset,
+      duration,
+    }),
+  )
+}
+
+///|
 /// Return the number of cached intermediate hits on the active sample buffer.
 pub fn analysis_cache_hits() -> Int32 {
   match state.cache {
@@ -1387,7 +1399,7 @@ pub fn analyze_spectral_json(
 ) -> String {
   let ctx = get_context(fs)
   let ltas_res = ctx.ltas(bandwidth~)
-  let cog = ctx.center_of_gravity(power~, fmin~, fmax~)
+  let (cog, weight) = ctx.centroid_with_weight(power~, fmin~, fmax~)
   let sb = StringBuilder()
   sb <+
     "{\"ltas\": {\"f1\": \{fmt_num(ltas_res.f1)}, \"df\": \{fmt_num(ltas_res.df)}, \"values\": ["
@@ -1397,7 +1409,8 @@ pub fn analyze_spectral_json(
     }
     sb.write_string(fmt_num(ltas_res.values[i]))
   }
-  sb <+ "]}, \"centerOfGravityHz\": \{fmt_opt_double(cog)}}"
+  sb <+
+    "]}, \"centerOfGravityHz\": \{fmt_opt_double(cog)}, \"centerOfGravityWeight\": \{fmt_num(weight)}}"
   sb.to_string()
 }
 
@@ -1947,7 +1960,7 @@ pub fn analyze_spectral_flat_json(
 ) -> String {
   let ctx = get_context(fs)
   let ltas_res = ctx.ltas(bandwidth~)
-  let cog = ctx.center_of_gravity(power~, fmin~, fmax~)
+  let (cog, weight) = ctx.centroid_with_weight(power~, fmin~, fmax~)
   state.out_matrix = ltas_res.values
-  "{\"f1\": \{fmt_num(ltas_res.f1)}, \"df\": \{fmt_num(ltas_res.df)}, \"len\": \{ltas_res.values.length()}, \"centerOfGravityHz\": \{fmt_opt_double(cog)}}"
+  "{\"f1\": \{fmt_num(ltas_res.f1)}, \"df\": \{fmt_num(ltas_res.df)}, \"len\": \{ltas_res.values.length()}, \"centerOfGravityHz\": \{fmt_opt_double(cog)}, \"centerOfGravityWeight\": \{fmt_num(weight)}}"
 }

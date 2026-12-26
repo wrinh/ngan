@@ -44,6 +44,7 @@ pub fn spectrogram(
   maximum_frequency~ : Double = 5000.0,
   time_step~ : Double = 0.002,
   frequency_step~ : Double = 20.0,
+  span? : @types.AnalysisSpan,
 ) -> @types.Spectrogram {
   let nx = samples.length()
   if nx == 0 || sample_rate <= 0.0 || window_length <= 0.0 {
@@ -71,9 +72,16 @@ pub fn spectrogram(
   if nwin < 2 {
     return empty_spectrogram()
   }
-  let number_of_times = 1 + @math.floor_int((dur - physical_width) / dt)
-  let t1 = 0.5 * dx +
-    0.5 * ((nx - 1).to_double() * dx - (number_of_times - 1).to_double() * dt)
+  let total = match span {
+    Some(s) => @math.floor(s.duration * sample_rate + 0.5)
+    None => nx.to_double()
+  }
+  let nt = 1 + @math.floor_int((total * dx - physical_width) / dt)
+  let first = 0.5 * dx + 0.5 * ((total - 1.0) * dx - (nt - 1).to_double() * dt)
+  guard slice_frame_grid(nt, first, dt, dur, physical_width, span) is Some(grid) else {
+    return empty_spectrogram()
+  }
+  let { count: number_of_times, t1, .. } = grid
   // Frequency sampling of the FFT.
   let mut fmax = maximum_frequency
   if fmax <= 0.0 || fmax > nyquist {
@@ -125,8 +133,7 @@ pub fn spectrogram(
   let frame_buf : FixedArray[Double] = FixedArray::make(nwin, 0.0)
   let pw : FixedArray[Double] = FixedArray::make(half_nfft + 1, 0.0)
   for iframe in 0..<number_of_times {
-    let t = t1 + iframe.to_double() * dt
-    let lo = low_index(t, sample_rate)
+    let lo = grid.low_index(iframe, sample_rate)
     let start = lo + 1 - halfnsamp
     if start >= 0 && start + nwin <= nx {
       for k in 0..<nwin {

@@ -22,6 +22,7 @@ import {
   barkToHz,
   spectrogramToDbMatrix,
   planAudioChunks,
+  mergeChunkAnalyses,
   createNganWorker,
   createNganWorkerPool,
   NganWorkerPool,
@@ -146,6 +147,16 @@ test('analyzeFormants recovers F1=500 Hz and F2=1500 Hz (raw & tracked)', async 
   const fs = 16000;
   const noiseVowel = makeNoiseVowel(500, 1500, 100, fs, 1.0);
 
+  // Praat 6.1.38, To Formant (burg) with two formants and no resampling.
+  const matched = engine.analyzeFormants(noiseVowel, fs, {
+    maxNumFormants: 2,
+    maxFormantFreq: fs / 2,
+  });
+  const meanB1 =
+    matched.frames.reduce((sum, fr) => sum + fr.formants[0].bandwidth, 0) /
+    matched.frames.length;
+  assert.ok(Math.abs(meanB1 - 327.318) < 3.0, `meanB1=${meanB1}`);
+
   const raw = engine.analyzeFormants(noiseVowel, fs, {
     maxNumFormants: 5,
     maxFormantFreq: 5500,
@@ -192,6 +203,18 @@ test('analyzeHarmonicity, analyzeSpectrogram, analyzeVoiceReport, analyzeSpectra
   const vowel = makeVowel(180, 220, fs, 1.2);
 
   const hnr = engine.analyzeHarmonicity(makeSine(220, fs, 1.0), fs);
+  const short = makeSine(220, fs, 0.05);
+  const cc = engine.analyzeHarmonicity(short, fs, { method: 'cc' });
+  assert.equal(cc.values.length, 3);
+  assert.deepEqual(cc, engine.analyzeHarmonicity(short, fs, {
+    method: 'cc', periodsPerWindow: 1,
+  }));
+  assert.equal(engine.analyzeHarmonicity(short, fs, {
+    method: 'cc', periodsPerWindow: 4.5,
+  }).values.length, 0);
+  assert.deepEqual(hnr, engine.analyzeHarmonicity(makeSine(220, fs, 1.0), fs, {
+    method: 'ac', periodsPerWindow: 4.5,
+  }));
   const voicedHnr = hnr.values.filter((v) => v !== null);
   assert.ok(voicedHnr.length > 10);
   assert.ok(voicedHnr[Math.floor(voicedHnr.length / 2)] > 20);
@@ -381,6 +404,36 @@ test('NganStreamSession handles incremental 128-sample chunks via WASM ring buff
   assert.equal(session.totalSamples, 0);
 });
 
+test('sessions on one engine keep independent samples, hop counters and analysis buffers', async () => {
+  const engine = await enginePromise;
+  const fs = 16000;
+  const input = makeSine(220, fs, 0.08);
+  const a = engine.createStreamSession({ sampleRate: fs, windowDurationSeconds: 0.08 });
+  assert.equal(a.pushSamples(input.subarray(0, 800)).length, 0);
+  const b = engine.createStreamSession({ sampleRate: fs, windowDurationSeconds: 0.05 });
+  b.pushSamples([9, 8]);
+  assert.equal(a.totalSamples, 800);
+  assert.equal(a.pushSamples(input.subarray(800)).length, 1);
+  assert.deepEqual(b.getRecentSamples(), Float64Array.of(9, 8));
+  engine.writeSamples([1, 2, 3]);
+  b.reset();
+  assert.equal(b.bufferedSamples, 0);
+  assert.equal(a.totalSamples, input.length);
+  assert.deepEqual(a.getRecentSamples(), input);
+  assert.equal(engine.exports.samples_len(), 3);
+  assert.equal(engine.exports.get_sample(0), 1);
+
+  // Emulate a raw WASM instance for which the SDK has no module factory.
+  const raw = new NganEngine({
+    ...engine.exports,
+    ring_reset: (capacity) => engine.exports.ring_reset(capacity),
+  });
+  const first = raw.createStreamSession();
+  first.pushSamples([4, 5]);
+  assert.throws(() => raw.createStreamSession(), /already has a stream session/);
+  assert.deepEqual(first.getRecentSamples(), Float64Array.of(4, 5));
+});
+
 test('AudioWorklet processor downsamples 48 kHz stereo to 16 kHz mono hops cleanly', async () => {
   const engine = await enginePromise;
   const posted = [];
@@ -556,6 +609,152 @@ test('planAudioChunks, analyzeLongAudio, and streamLongAudio handle chunking, pr
     }),
     { name: 'AbortError' },
   );
+});
+
+const chunkOptions = {
+  intensity: false, pitch: false, formants: false, yieldBetweenChunks: false,
+  chunkDurationSeconds: 1, overlapDurationSeconds: 0.25,
+};
+
+test('a voice break crossing a chunk boundary is counted once, regardless of padding', async () => {
+  const engine = await enginePromise;
+  const fs = 16000;
+  const x = makeSine(220, fs, 2);
+  x.fill(0, 0.9 * fs, 1.1 * fs);
+  const full = engine.analyzeVoiceReport(x, fs);
+  assert.equal(full.numberOfVoiceBreaks, 1);
+  for (const overlapDurationSeconds of [0, 0.05, 0.25, 0.5]) {
+    const { voiceReport } = await engine.analyzeLongAudio(x, fs, {
+      ...chunkOptions, overlapDurationSeconds, voiceReport: true,
+    });
+    assert.equal(voiceReport.numberOfVoiceBreaks, 1);
+    assert.ok(Math.abs(voiceReport.degreeOfVoiceBreaks - full.degreeOfVoiceBreaks) < 1e-9);
+  }
+  const silent = await engine.analyzeLongAudio(new Float64Array(x.length), fs, {
+    ...chunkOptions, voiceReport: true,
+  });
+  assert.equal(silent.voiceReport.numberOfVoiceBreaks, 0);
+  assert.equal(silent.voiceReport.degreeOfVoiceBreaks, 1);
+});
+
+test('chunked frames use the same symmetric grid as a single analysis', async () => {
+  const engine = await enginePromise;
+  const fs = 16000;
+  const x = makeSine(220, fs, 3);
+  const pitch = { method: 'filtered_ac' };
+  const full = engine.analyzePitch(x, fs, pitch);
+  const merged = await engine.analyzeLongAudio(x, fs, { ...chunkOptions, pitch });
+  assert.equal(merged.pitch.frames.length, full.frames.length);
+  assert.equal(merged.pitch.dt, full.dt);
+  for (const [i, frame] of merged.pitch.frames.entries()) {
+    assert.ok(Math.abs(frame.time - (full.t1 + i * full.dt)) < 1e-9, `frame ${i}`);
+  }
+
+  // Odd input length, non-integral resampling ratio, requested overlap = 0.
+  // Check the samples used for measurements as well as the timestamps.
+  const odd = makeVowel(170, 260, fs, 2.1 + 1 / fs);
+  assert.equal(odd.length, 33601);
+  const opts = {
+    ...chunkOptions, chunkDurationSeconds: 0.3001, overlapDurationSeconds: 0,
+    pitch: { method: 'cc' }, intensity: true, formants: true, mfcc: true,
+  };
+  const ref = engine.analyze(odd, fs, opts);
+  const actual = await engine.analyzeLongAudio(odd, fs, opts);
+  assert.deepEqual(actual.intensity.values, ref.intensity.values);
+  for (const key of ['pitch', 'formants', 'mfcc']) {
+    assert.equal(actual[key].frames.length, ref[key].frames.length, key);
+    assert.equal(actual[key].dt, ref[key].dt);
+    for (const [i, frame] of actual[key].frames.entries()) {
+      assert.ok(Math.abs(frame.time - ref[key].frames[i].time) < 1e-9, `${key} ${i}`);
+    }
+  }
+});
+
+function assertMatrixMatches(actual, expected) {
+  assert.equal(actual.numberOfTimeFrames, expected.numberOfTimeFrames);
+  assert.equal(actual.dt, expected.dt);
+  assert.ok(Math.abs(actual.t1 - expected.t1) < 1e-9);
+  const a = actual.power ?? actual.values;
+  const b = expected.power ?? expected.values;
+  assert.equal(a.length, b.length);
+  let maxError = 0;
+  for (let i = 0; i < a.length; i++) {
+    maxError = Math.max(maxError, Math.abs(a[i] - b[i]) / Math.max(1, Math.abs(b[i])));
+  }
+  assert.ok(maxError < 1e-9, `matrix error ${maxError}`);
+}
+
+test('time caps use one stride and average linear power across chunk boundaries', async () => {
+  const engine = await enginePromise;
+  const fs = 16000;
+  const x = makeSine(220, fs, 2.1);
+  for (let i = fs; i < 2 * fs; i++) x[i] *= 0.03;
+  for (const maxTimeColumns of [100, 1]) {
+    const spectrogram = { maxTimeColumns };
+    const ref = engine.analyzeSpectrogram(x, fs, spectrogram);
+    const chunks = [];
+    for await (const chunk of engine.streamLongAudio(x, fs, { ...chunkOptions, spectrogram })) {
+      chunks.push(chunk);
+    }
+    const { spectrogram: grid, duration } = mergeChunkAnalyses(chunks, fs, x.length / fs);
+    assert.ok(grid.numberOfTimeFrames <= maxTimeColumns);
+    assert.ok(grid.t1 + (grid.numberOfTimeFrames - 1) * grid.dt <= duration);
+    assertMatrixMatches(grid, ref);
+  }
+});
+
+test('worker chunks preserve capped Mel, Bark and cepstral matrices on a short last chunk', async () => {
+  const engine = await enginePromise;
+  const pool = await createNganWorkerPool({ poolSize: 2 });
+  try {
+    const fs = 44100;
+    const x = makeSine(220, fs, 0.76);
+    const cap = { maxTimeColumns: 17 };
+    const opts = {
+      ...chunkOptions, chunkDurationSeconds: 0.24, overlapDurationSeconds: 0,
+      spectrogram: cap, melSpectrogram: cap, barkSpectrogram: cap,
+      cpps: { ...cap, timeStep: 0.01, includeCepstrogram: true },
+    };
+    const ref = engine.analyze(x, fs, opts);
+    const actual = await pool.analyzeLongAudio(x, fs, opts);
+    for (const key of ['spectrogram', 'melSpectrogram', 'barkSpectrogram']) {
+      assertMatrixMatches(actual[key], ref[key]);
+    }
+    assertMatrixMatches(actual.cpps.cepstrogram, ref.cpps.cepstrogram);
+  } finally {
+    await pool.terminate();
+  }
+});
+
+test('merged spectral centroid weights core energy even with different FFT lengths', async () => {
+  const engine = await enginePromise;
+  const fs = 16000;
+  for (const duration of [2, 1.25]) {
+    const x = makeSine(200, fs, duration);
+    x.set(makeSine(2000, fs, duration - 1).map(v => 0.1 * v), fs);
+    const full = engine.analyzeSpectral(x, fs);
+    for (const overlapDurationSeconds of [0, 0.5]) {
+      const { spectral } = await engine.analyzeLongAudio(x, fs, {
+        ...chunkOptions, overlapDurationSeconds, spectral: true,
+      });
+      assert.ok(Math.abs(spectral.centerOfGravityHz - full.centerOfGravityHz) < 2);
+      assert.ok(Math.abs(spectral.centerOfGravityWeight / full.centerOfGravityWeight - 1) < 1e-9);
+    }
+  }
+
+  // Only the chosen frequency band contributes to the centroid denominator.
+  // Put each tone exactly on an FFT bin so there is no out-of-band leakage.
+  const rate = 8192;
+  const x = makeSine(256, rate, 2);
+  x.set(makeSine(2048, rate, 1).map(v => 0.1 * v), rate);
+  const band = { power: 1, fmin: 1024, fmax: 3072 };
+  const { spectral } = await engine.analyzeLongAudio(x, rate, { ...chunkOptions, spectral: band });
+  assert.ok(Math.abs(spectral.centerOfGravityHz - 2048) < 1e-6);
+  const silent = await engine.analyzeLongAudio(new Float64Array(x.length), rate, {
+    ...chunkOptions, spectral: true,
+  });
+  assert.equal(silent.spectral.centerOfGravityHz, null);
+  assert.equal(silent.spectral.centerOfGravityWeight, 0);
 });
 
 test('createNganWorker runs single RPCs, analyzeLongAudio with onProgress, and streamLongAudio off-thread', async () => {
@@ -920,6 +1119,7 @@ test('linear-memory staging and zero-JSON flat exports match legacy *_json expor
   assert.equal(spFlat.ltas.values.length, spLeg.ltas.values.length);
   for (let i = 0; i < spLeg.ltas.values.length; i++) close(spFlat.ltas.values[i], spLeg.ltas.values[i]);
   close(spFlat.centerOfGravityHz, spLeg.centerOfGravityHz);
+  close(spFlat.centerOfGravityWeight, spLeg.centerOfGravityWeight);
 
   // Spectrogram / Mel / Bark / Cepstrogram return Float64Array
   const sg = engine.analyzeSpectrogram(clip, fs, { maxTimeColumns: 100 });

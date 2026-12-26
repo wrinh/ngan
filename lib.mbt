@@ -29,6 +29,7 @@
 
 ///|
 pub using @types {
+  type AnalysisSpan,
   type PitchFrame,
   type FormantValue,
   type FormantFrame,

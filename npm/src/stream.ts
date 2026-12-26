@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 ngan contributors
 
-import type { NganEngine } from './index.js';
+import { NganEngine } from './index.js';
+import { createSessionExports } from './loader.js';
 import type {
   AcousticAnalysis,
   AnalyzeAllOptions,
@@ -16,6 +17,9 @@ import {
   createWorkletModuleUrl,
   NGAN_WORKLET_PROCESSOR_NAME,
 } from './worklet-processor.js';
+
+// Hand-instantiated WASM exports have no module to instantiate again.
+const externalRings = new WeakMap<NganWasmExports['ring_reset'], WeakRef<NganStreamSession>>();
 
 /**
  * Real-time sliding-window acoustic analysis session backed by the WASM-GC
@@ -41,8 +45,9 @@ export class NganStreamSession {
   private samplesSinceLastHop = 0;
 
   constructor(engine: NganEngine, options: StreamSessionOptions = {}) {
-    this.engine = engine;
-    this.exports = engine.exports;
+    const isolated = createSessionExports(engine.exports);
+    this.engine = isolated ? new NganEngine(isolated) : engine;
+    this.exports = this.engine.exports;
     this.sampleRate = options.sampleRate ?? 16000;
     this.historyDurationSeconds = options.historyDurationSeconds ?? 5.0;
     this.windowDurationSeconds = options.windowDurationSeconds ?? 0.08;
@@ -67,6 +72,12 @@ export class NganStreamSession {
       Math.ceil(this.sampleRate * this.historyDurationSeconds),
     );
 
+    if (!isolated) {
+      if (externalRings.get(this.exports.ring_reset)?.deref()) {
+        throw new Error('This WASM instance already has a stream session. Use createNgan() for concurrent sessions.');
+      }
+      externalRings.set(this.exports.ring_reset, new WeakRef(this));
+    }
     this.exports.ring_reset(this.capacitySamples);
   }
 

@@ -27,6 +27,7 @@ fn pitch_cc_core(
   periods_per_window~ : Double,
   auto_raise_candidates~ : Bool,
   global_stats? : (Double, Double),
+  span? : @types.AnalysisSpan,
 ) -> @types.PitchTier {
   let empty : Array[@types.PitchFrame] = []
   let nx = samples.length()
@@ -58,10 +59,10 @@ fn pitch_cc_core(
   let m_len = n_tpl + max_r_lag
   let dur = nx.to_double() / sample_rate
   let window_dur = (periods_per_window + 1.0) / pitch_floor
-  guard short_term_analysis(dur, window_dur, dt) is Some(sa) else {
+  guard short_term_analysis(dur, window_dur, dt, span?) is Some(sa) else {
     return { t1: 0.0, dt: 0.0, frames: empty, }
   }
-  let (nframes, t1) = sa
+  let { count: nframes, t1, .. } = sa
   let mut maxn = if max_candidates > 2 { max_candidates } else { 2 }
   if auto_raise_candidates {
     let auto_raise = @math.floor_int(pitch_ceiling / pitch_floor)
@@ -102,8 +103,7 @@ fn pitch_cc_core(
     maxn - 1
   }
   for fi in 0..<nframes {
-    let t = t1 + fi.to_double() * dt
-    let lo = low_index(t, sample_rate)
+    let lo = sa.low_index(fi, sample_rate)
     // Local mean over one longest period on both sides.
     let mut m_start = lo + 1 - nsamp_period
     let mut m_end = lo + nsamp_period

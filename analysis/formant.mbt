@@ -17,6 +17,7 @@ pub fn formants_from_preprocessed(
   time_step~ : Double = 0.0,
   max_num_formants~ : Int32 = 5,
   window_length~ : Double = 0.025,
+  span? : @types.AnalysisSpan,
 ) -> @types.FormantTier {
   let empty : Array[@types.FormantFrame] = []
   let n = data.length()
@@ -33,17 +34,17 @@ pub fn formants_from_preprocessed(
     return { t1: 0.0, dt: 0.0, frames: empty, }
   }
   let win = @dsp.gaussian_window(nwin)
-  let dur = n.to_double() / fs
-  guard short_term_analysis(dur, nwin.to_double() / fs, dt) is Some(sa) else {
+  let dur = resampled_slice_duration(n, fs, span)
+  guard short_term_analysis(dur, nwin.to_double() / fs, dt, span?) is Some(sa) else {
     return { t1: 0.0, dt: 0.0, frames: empty, }
   }
-  let (nframes, t1) = sa
+  let { count: nframes, t1, .. } = sa
   let nyquist = 0.5 * fs
   let wframe : FixedArray[Double] = FixedArray::make(nwin, 0.0)
   let frames : Array[@types.FormantFrame] = []
   for fi in 0..<nframes {
     let t = t1 + fi.to_double() * dt
-    let lo = low_index(t, fs)
+    let lo = sa.low_index(fi, fs)
     let mut left = lo + 1 - halfnsamp
     let mut right = lo + halfnsamp
     if left < 0 {
@@ -93,7 +94,8 @@ pub fn formants_from_preprocessed(
               if f >= 50.0 && f <= nyquist - 50.0 {
                 formants.push({
                   frequency: f,
-                  bandwidth: -@math.ln(r) * nyquist / @math.PI,
+                  // Praat takes the log of the squared modulus of the pole.
+                  bandwidth: -@math.ln(r) * fs / @math.PI,
                 })
               }
             }

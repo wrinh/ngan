@@ -288,7 +288,7 @@ Where the original engine specification and the Praat sources disagree, ngan fol
 
 ## Accuracy & Browser Benchmark
 
-The test suite (`moon test`, 75 tests; `npm --prefix npm test`, 13 tests) plus end-to-end real-browser verification in **Headless Microsoft Edge 159 (V8 WasmGC + 128-bit Wasm SIMD)** pin behavior across all analyzers, `decodeAudio()`, `NganEngine.analyze()` intermediate reuse, `createNganWorkerPool()`, `streamLongAudio()`, `TextGrid` segment summarization, and incremental streaming sessions.
+The test suites (`moon test` and `npm --prefix npm test`) cover the analyzers, chunk boundaries, Worker Pool and streaming sessions. End-to-end checks in **Headless Microsoft Edge 159 (V8 WasmGC + 128-bit Wasm SIMD)** also exercise `decodeAudio()`, `NganEngine.analyze()` intermediate reuse, `createNganWorkerPool()`, `streamLongAudio()`, `TextGrid` segment summarization, and incremental streaming sessions.
 
 Below are direct side-by-side measurements of `@wrinh/ngan` v0.4.0 (`219.16 KiB` / `224,422 B` `ngan.wasm`, compiled with `moonbitlang/core/simd` `f64x2` vectorization, linear-memory WASM staging, and Worker Pool) in **Headless Microsoft Edge 159 (V8 WasmGC + SIMD)** against **Praat 7.0** native C++ on identical 16 kHz mono WAV signals (`vowel_1_5s.wav` = 1.5 s gliding vowel; `speech_5s.wav` = 5.0 s multi-segment voiced audio with two 0.3 s unvoiced breaks; `long_30s.wav` = 30.0 s tiled signal):
 

@@ -112,6 +112,14 @@ await pool.terminate();
 
 `analyze()`, `analyzeLongAudio()`, and `streamLongAudio()` are also available directly on `NganEngine` (with automatic WASM-side intermediate result caching across `analyzeActive*` calls on the active sample buffer).
 
+### Joining long recordings
+
+If you supply `wasmSource`, update the WASM binary together with the SDK. The `begin_chunk` export enables recording-wide frame alignment.
+
+- Frame times follow the symmetric Praat grid for the whole recording. The SDK extends `overlapDurationSeconds` when a window or resampling filter needs more samples. Each frame belongs to one chunk.
+- `maxTimeColumns` limits the entire spectrogram, Mel/Bark spectrogram or power cepstrogram. A column can span several chunks. For streaming, pass the complete chunks in order to `mergeChunkAnalyses(chunks, sampleRate, durationSeconds)` to finish partial columns using their `columnEdges` sums. All averages use linear power.
+- The merged voice report counts breaks between consecutive pulses, including gaps across chunks. The spectral centroid uses the integrated FFT weights from each core, excluding overlap. Separate FFTs can give slightly different results from one full-length FFT.
+
 ## CPPS, MFCC, Mel/Bark Spectrograms, Voice Report & TD-PSOLA
 
 ```ts
@@ -162,6 +170,8 @@ const mic = await ngan.startMicrophoneStream({
 const snapshot = mic.session.analyzeRecentHistory(3.0, { spectrogram: true });
 await mic.stop();
 ```
+
+Sessions created with `createNgan()` or `loadNganWasm()` reuse the compiled module, each with its own WASM instance, audio history and analysis buffers. For a manually instantiated WASM module, use one active session per instance.
 
 ## Browser Performance (Microsoft Edge 159, V8 WasmGC + SIMD)
 

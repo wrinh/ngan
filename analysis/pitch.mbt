@@ -704,6 +704,7 @@ fn pitch_ac_core(
   use_gaussian~ : Bool,
   auto_raise_candidates~ : Bool,
   global_stats? : (Double, Double),
+  span? : @types.AnalysisSpan,
 ) -> @types.PitchTier {
   let empty : Array[@types.PitchFrame] = []
   let nx = samples.length()
@@ -754,10 +755,11 @@ fn pitch_ac_core(
   let nsamp_period = @math.floor_int(sample_rate / pitch_floor)
   let halfnsamp_period = nsamp_period / 2 + 1
   let dur = nx.to_double() / sample_rate
-  guard short_term_analysis(dur, nwin.to_double() / sample_rate, dt) is Some(sa) else {
+  guard short_term_analysis(dur, nwin.to_double() / sample_rate, dt, span?)
+    is Some(sa) else {
     return { t1: 0.0, dt: 0.0, frames: empty, }
   }
-  let (nframes, t1) = sa
+  let { count: nframes, t1, .. } = sa
   let mut maxn = if max_candidates > 2 { max_candidates } else { 2 }
   if auto_raise_candidates {
     let auto_raise = @math.floor_int(pitch_ceiling / pitch_floor)
@@ -819,8 +821,7 @@ fn pitch_ac_core(
     brent_ixmax
   }
   for fi in 0..<nframes {
-    let t = t1 + fi.to_double() * dt
-    let lo = low_index(t, sample_rate)
+    let lo = sa.low_index(fi, sample_rate)
     // Local mean over one longest period on both sides.
     let mut m_start = lo + 1 - nsamp_period
     let mut m_end = lo + nsamp_period
@@ -1053,6 +1054,7 @@ pub fn pitch_filtered_ac(
   octave_cost~ : Double = 0.055,
   octave_jump_cost~ : Double = 0.35,
   voiced_unvoiced_cost~ : Double = 0.14,
+  span? : @types.AnalysisSpan,
 ) -> @types.PitchTier {
   if samples.length() == 0 ||
     sample_rate <= 0.0 ||
@@ -1075,8 +1077,10 @@ pub fn pitch_filtered_ac(
     octave_cost~,
     octave_jump_cost~,
     voiced_unvoiced_cost~,
-    periods_per_window=if very_accurate { 6.0 } else { 3.0 },
+    // pitch_ac_core doubles the physical span for Gaussian windows.
+    periods_per_window=3.0,
     use_gaussian=very_accurate,
+    span?,
     auto_raise_candidates=true,
   )
 }

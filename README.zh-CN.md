@@ -160,7 +160,13 @@ for await (const chunk of worker.streamLongAudio(longSamples, sampleRate, {
 await worker.terminate();
 ```
 
+分块时，所有帧都按整段录音的 Praat 对称时间网格定位。如果分析窗或重采样滤波器需要更多样本，SDK 会自动增加 `overlapDurationSeconds` 指定的边距。合并语音报告时，SDK 根据去掉重叠区后的脉冲间隔统计断音。频谱重心按各块有效区间的频谱权重合并，和整段只做一次 FFT 的结果可能略有差异。
+
+`maxTimeColumns` 限制整段录音的矩阵列数。语谱图、Mel/Bark 谱和功率倒谱图均在线性功率域取平均。如果一个输出列跨越多个块，请保留 `columnEdges`，按顺序把完整分块传给 `mergeChunkAnalyses(chunks, sampleRate, durationSeconds)`，以获得该列的最终结果。
+
 ### 3. 实时麦克风流式分析（`AudioWorklet` + O(1) WASM 环形缓冲区）
+
+通过 `createNgan()` 或 `loadNganWasm()` 加载的引擎可以同时运行多个会话。会话共享已编译的模块，各自使用独立的 WASM 实例、音频历史和分析缓冲区。手动实例化 WASM 时，每个实例只支持一个活动会话。
 
 ```ts
 const mic = await ngan.startMicrophoneStream({

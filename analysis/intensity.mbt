@@ -5,31 +5,92 @@
 // Ported from fon/Sound_to_Intensity.cpp.
 
 ///|
+/// A contiguous part of a recording's symmetric analysis grid. Keep the
+/// original time expression for indexing samples. Rounding a slice-local
+/// timestamp instead can move windows by one sample at half-sample ties.
+priv struct FrameGrid {
+  count : Int32
+  t1 : Double
+  dt : Double
+  origin : Double
+  first : Int32
+  offset : Double
+}
+
+///|
 /// Praat's Sampled_shortTermAnalysis: fit as many windows of
 /// `window_dur` seconds symmetrically in a sound of `dur` seconds with
-/// spacing `dt`, returning (numberOfFrames, timeOfFirstFrame).
+/// spacing `dt`. When given a slice, return the part of that grid it covers.
 fn short_term_analysis(
   dur : Double,
   window_dur : Double,
   dt : Double,
-) -> (Int32, Double)? {
-  if dt <= 0.0 || window_dur > dur {
+  span? : @types.AnalysisSpan,
+) -> FrameGrid? {
+  let full = match span {
+    Some(s) => s.duration
+    None => dur
+  }
+  if dt <= 0.0 || window_dur > full {
     return None
   }
-  let nf = @math.floor_int((dur - window_dur) / dt) + 1
+  let nf = @math.floor_int((full - window_dur) / dt) + 1
   if nf < 1 {
     return None
   }
-  let mid = 0.5 * dur
+  let mid = 0.5 * full
   let t1 = mid - 0.5 * nf.to_double() * dt + 0.5 * dt
-  Some((nf, t1))
+  slice_frame_grid(nf, t1, dt, dur, window_dur, span)
+}
+
+///|
+/// Intersect the recording grid with the windows available in a slice.
+/// Include padding for tracking. The SDK retains only centres in the core.
+fn slice_frame_grid(
+  nf : Int32,
+  t1 : Double,
+  dt : Double,
+  dur : Double,
+  window_dur : Double,
+  span : @types.AnalysisSpan?,
+) -> FrameGrid? {
+  guard span is Some(s) else {
+    return Some({ count: nf, t1, dt, origin: t1, first: 0, offset: 0.0, })
+  }
+  let half = 0.5 * window_dur
+  let first = @math.ceil_int((s.offset + half - t1 - 1.0e-9) / dt).max(0)
+  let last = @math.floor_int((s.offset + dur - half - t1 + 1.0e-9) / dt).min(
+    nf - 1,
+  )
+  if last < first {
+    None
+  } else {
+    Some({
+      count: last - first + 1,
+      t1: t1 + first.to_double() * dt - s.offset,
+      dt,
+      origin: t1,
+      first,
+      offset: s.offset,
+    })
+  }
+}
+
+///|
+fn FrameGrid::sample_position(
+  self : FrameGrid,
+  i : Int32,
+  fs : Double,
+) -> Double {
+  let t = self.origin + (self.first + i).to_double() * self.dt
+  t * fs - @math.floor(self.offset * fs + 0.5)
 }
 
 ///|
 /// Praat's Sampled_xToLowIndex for a sound starting at t = 0.5 / fs
 /// (0-based index of the sample just below or at `t`).
-fn low_index(t : Double, fs : Double) -> Int32 {
-  @math.floor(t * fs - 0.5).to_int()
+fn FrameGrid::low_index(self : FrameGrid, i : Int32, fs : Double) -> Int32 {
+  @math.floor_int(self.sample_position(i, fs) - 0.5)
 }
 
 ///|
@@ -52,6 +113,7 @@ pub fn intensity(
   min_pitch~ : Double = 100.0,
   time_step~ : Double = 0.0,
   subtract_mean~ : Bool = true,
+  span? : @types.AnalysisSpan,
 ) -> @types.IntensityTier {
   let nx = samples.length()
   if nx == 0 || sample_rate <= 0.0 || min_pitch <= 0.0 {
@@ -68,14 +130,13 @@ pub fn intensity(
   let window = @dsp.kaiser_window(nwin, beta=2.0 * @math.PI * @math.PI + 0.5)
   let centre = half // window centre index
   let dur = nx.to_double() / sample_rate
-  guard short_term_analysis(dur, physical_window, dt) is Some(sa) else {
+  guard short_term_analysis(dur, physical_window, dt, span?) is Some(sa) else {
     return { t1: 0.0, dt: 0.0, values: FixedArray::make(0, 0.0), }
   }
-  let (nframes, t1) = sa
+  let { count: nframes, t1, .. } = sa
   let values : FixedArray[Double] = FixedArray::make(nframes, 0.0)
   for i in 0..<nframes {
-    let t = t1 + i.to_double() * dt
-    let sound_centre = @math.round_int(t * sample_rate)
+    let sound_centre = @math.round_int(sa.sample_position(i, sample_rate))
     let mut left = sound_centre - half
     let mut right = sound_centre + half
     if left < 0 {
