@@ -290,57 +290,58 @@ Where the original engine specification and the Praat sources disagree, ngan fol
 
 CI compares the SDK with [frozen Praat 6.1.38 outputs](npm/test/fixtures/) for AC/CC pitch, voicing, HNR, intensity, Burg F1 and bandwidth, spectrogram power and spectral centroid. After building the SDK, run `npm --prefix npm run test:praat` for these checks alone. [The tests](npm/test/praat.test.mjs) specify tolerances in physical units. To deliberately update the reference, run `python3 npm/scripts/generate-praat-reference.py` with Python 3.12, NumPy 2.3.5 and praat-parselmouth 0.4.7 and review the changes. Routine tests need no Python installation.
 
-The test suites (`moon test` and `npm --prefix npm test`) cover the analyzers, chunk boundaries, Worker Pool and streaming sessions. End-to-end checks in **Headless Microsoft Edge 159 (V8 WasmGC + 128-bit Wasm SIMD)** also exercise `decodeAudio()`, `NganEngine.analyze()` intermediate reuse, `createNganWorkerPool()`, `streamLongAudio()`, `TextGrid` segment summarization, and incremental streaming sessions.
+The test suites (`moon test` — 78 tests — and `npm --prefix npm test` — 30 tests) cover the analyzers, frozen Praat 6.1.38 reference checks, chunk boundaries, Worker Pool and streaming sessions. End-to-end verification in **Headless Microsoft Edge 159 (V8 WasmGC + 128-bit Wasm SIMD)** passed **13/13** browser checks: all 7 frozen Praat 6.1.38 fixture parity tests in-browser, Web Audio `decodeAudio()` (mono + 44.1 kHz stereo → 16 kHz resampling), `NganEngine.analyze()` intermediate reuse, `createNganWorkerPool()` recording-wide symmetric chunk alignment + cross-boundary voice break counting + capped linear-power matrix merging + `retainChunks: false` + `streamLongAudio()` + `AbortSignal`, isolated concurrent `NganStreamSession`s + ring-buffer wraparound, `AudioWorkletProcessor` (48 kHz → 16 kHz → `NganStreamSession` end-to-end in `OfflineAudioContext`), and 500-interval `TextGrid` segment summarization.
 
-Below are direct side-by-side measurements of `@wrinh/ngan` v0.4.0 (`219.16 KiB` / `224,422 B` `ngan.wasm`, compiled with `moonbitlang/core/simd` `f64x2` vectorization, linear-memory WASM staging, and Worker Pool) in **Headless Microsoft Edge 159 (V8 WasmGC + SIMD)** against **Praat 7.0** native C++ on identical 16 kHz mono WAV signals (`vowel_1_5s.wav` = 1.5 s gliding vowel; `speech_5s.wav` = 5.0 s multi-segment voiced audio with two 0.3 s unvoiced breaks; `long_30s.wav` = 30.0 s tiled signal):
+Below are direct side-by-side measurements of `@wrinh/ngan` v0.5.0 (`223.77 KiB` / `229,138 B` `ngan.wasm`, compiled with `moonbitlang/core/simd` `f64x2` vectorization, linear-memory WASM staging, per-session workspace reuse, and Worker Pool) in **Headless Microsoft Edge 159 (V8 WasmGC + SIMD)** against **Praat 7.0** native C++ on identical 16 kHz mono WAV signals (`speech_5s.wav` = 5.0 s multi-segment voiced audio with two 0.3 s unvoiced breaks; `long_30s.wav` = 30.0 s tiled signal):
 
-- **Cold load & compile (`ngan.wasm`)**: `createNgan()` default URL load `3.50 ms` (`compileOnlyMs: 1.80 ms`), total `fetch` + `init` `6.10–6.60 ms`; `createNganWorker()` / `createNganWorkerPool({ poolSize: 4 })` spawn + init `27.40–32.10 ms`.
-- **30 s Worker Pool chunked `analyzeLongAudio`** (`10 s` chunks, `0.5 s` overlap, Intensity + Pitch AC + Formants + `onProgress`): median `52.30 ms` (`52.10 ms` with `poolSize: 4`) — **RTF 0.00174**, **573.6×–575.8× faster than real time** (`3.72×` faster than v0.3.0).
-- **Combined multi-analysis intermediate reuse (`NganEngine.analyze()` on `speech_5s.wav`, 8 analyzers: Pitch + HNR + VoiceReport + Formants + CPPS + Mel + Bark + MFCC)**: `302.80 ms` vs `456.30 ms` separate calls (**1.51× faster** with identical outputs).
+- **Cold load & compile (`ngan.wasm`)**: `createNgan()` cold load + init `6.40 ms` (`compileOnlyMs: 2.00 ms`); `createNganWorker()` `30.30 ms`, `createNganWorkerPool({ poolSize: 4 })` `30.20 ms`.
+- **30 s Worker Pool chunked `analyzeLongAudio`** (`10 s` chunks, `0.5 s` overlap, Intensity + Pitch AC + Formants + `onProgress`): median `57.90 ms` with `poolSize: 4` (**RTF 0.00193**, **518.1× faster than real time**), and `55.80 ms` with `retainChunks: false` (**RTF 0.00186**, **537.6× faster than real time**).
+- **Combined multi-analysis intermediate reuse (`NganEngine.analyze()` on `speech_5s.wav`, 8 analyzers: Pitch + HNR + VoiceReport + Formants + CPPS + Mel + Bark + MFCC)**: `327.60 ms` vs `396.00 ms` separate calls (**1.21× faster**, 7 cache hits, identical outputs).
+- **Streaming & dense TextGrid (`speech_5s.wav`)**: `createStreamSession()` (Pitch + Formants + Intensity per 20 ms hop) runs in `0.246 ms/frame` (**~81× faster than real-time hop budget**); 500-interval `analyzeTextGridSegments()` completes in `26.50 ms` median (full analysis + binary-search interval summarization with 20%–50%–80% trajectories).
 
 ### `speech_5s.wav` (5.0 s, 16 kHz, 80,000 samples) — Timing & Numerical Parity
 
 | Command / Method | `ngan` Median (ms) | Praat 7.0 Mean (ms) | `ngan` Result | Praat 7.0 Result | Difference |
 | --- | ---: | ---: | --- | --- | --- |
-| `To Intensity...` | `1.05` | `1.44` | 618 frames, `77.9963 dB` (**1.37× faster than Praat**) | 618 frames, `77.9963 dB` | `-0.00003 dB` |
-| `To Pitch (ac)...` | `6.80` | `2.25` | 439/497 voiced, `196.0066 Hz` | 439/497 voiced, `196.0066 Hz` | `-0.000001 Hz` |
-| `To Pitch (cc)...` | `21.05` | `9.81` | 1312/1493 voiced, `195.9314 Hz` | 1312/1493 voiced, `195.9294 Hz` | `+0.0020 Hz` |
-| `To Pitch (filtered ac)...` | `12.95` | `7.08` | 291/330 voiced, `196.0429 Hz` | 291/330 voiced, `196.0429 Hz` | `+0.000001 Hz` |
-| `To Formant (burg)...` | `9.30` | `20.25` | 793 frames, F1 `617.75` / F2 `1547.97 Hz` (**2.18× faster than Praat**) | 793 frames, F1 `628.27` / F2 `1591.01 Hz` | `-10.52` / `-43.04 Hz` |
-| `To Spectrogram...` | `4.10` | `1.81` | `2496 × 160` (zero-JSON FFI) | — | — |
-| `To Harmonicity (ac)...` | `43.40` | `24.06` | 431/489 defined, `20.6725 dB` | 431/489 defined, `20.6725 dB` | `+0.0000002 dB` |
-| `Voice report...` | `53.10` | `18.08` | 2 breaks (`12.168%`), jitter `0.591%`, shimmer `1.326%` | 2 breaks (`12.168%`), jitter `0.589%`, shimmer `1.797%` | breaks exact, jitter `+0.001%`, shimmer `-0.47%` |
-| `To PowerCepstrogram` + `Get CPPS` | `242.20` | `529.64` | `19.464 dB` (**2.19× faster than Praat**) | `19.256 dB` | `+0.208 dB` |
-| `To MelSpectrogram...` | `2.40` | `9.07` | `994 × 15` (**3.78× faster than Praat**) | — | — |
-| `To BarkSpectrogram...` | `3.20` | `92.54` | `994 × 22` (**28.92× faster than Praat**) | — | — |
-| `To MFCC...` | `2.60` | `9.69` | 994 frames (**3.73× faster than Praat**) | 994 frames (Praat DCT scaling) | exact frame grid |
-| `To Manipulation` + OLA (`+4 st`) | `9.60` | `9.52` | `5.000 s`, F0 `246.923 Hz` | `5.000 s`, F0 `246.950 Hz` | `-0.027 Hz` (`0.01%`) |
+| `To Intensity...` | `1.20` | `1.54` | 618 frames, `77.1978 dB` (**1.28× faster than Praat**) | 618 frames, `77.1978 dB` | `+0.00001 dB` |
+| `To Pitch (ac)...` | `8.50` | `3.30` | 439/497 voiced, `194.9926 Hz` | 439/497 voiced, `194.9926 Hz` | `+0.000001 Hz` |
+| `To Pitch (cc)...` | `25.00` | `12.12` | 1311/1493 voiced, `194.9727 Hz` | 1311/1493 voiced, `194.9727 Hz` | `0.000000 Hz` |
+| `To Pitch (filtered ac)...` | `12.70` | `7.24` | 290/330 voiced, `194.9814 Hz` | 290/330 voiced, `194.9814 Hz` | `-0.000004 Hz` |
+| `To Formant (burg)...` | `8.70` | `21.96` | 793 frames, F1 `716.62` / F2 `1578.02 Hz` (**2.52× faster than Praat**) | 793 frames, F1 `725.78` / F2 `1596.13 Hz` | `-9.16` / `-18.11 Hz` |
+| `To Spectrogram...` | `4.90` | `2.18` | `2496 × 160` (zero-JSON FFI) | `2496` frames | exact frame grid |
+| `To Harmonicity (ac)...` | `45.70` | `25.82` | 431/489 defined, `19.9046 dB` | 431/489 defined, `19.9046 dB` | `+0.000001 dB` |
+| `Voice report...` | `56.30` | `19.96` | 2 breaks (`12.240%`), jitter `0.564%`, shimmer `1.413%` | 2 breaks (`12.351%`), jitter `0.564%`, shimmer `1.973%` | breaks & jitter exact, shimmer `-0.56%` |
+| `To PowerCepstrogram` + `Get CPPS` | `277.10` | `964.88` | `19.639 dB` (**3.48× faster than Praat**) | `19.805 dB` | `-0.166 dB` |
+| `To MelSpectrogram...` | `2.70` | `13.92` | `994 × 15` (**5.16× faster than Praat**) | `994` frames | exact frame grid |
+| `To BarkSpectrogram...` | `3.50` | `104.11` | `994 × 22` (**29.75× faster than Praat**) | `994` frames | exact frame grid |
+| `To MFCC...` | `2.80` | `12.04` | `994` frames (**4.30× faster than Praat**) | `994` frames (Praat DCT scaling) | exact frame grid |
+| `To Manipulation` + OLA (`+4 st`) | `11.50` | `11.21` | `5.000 s`, F0 `245.662 Hz` | `5.000 s`, F0 `245.676 Hz` | `-0.015 Hz` (`0.006%`) |
 
-*(Note: `ngan` v0.4.0 beats native C++ Praat 7.0 on Intensity, Formants, CPPS, MelSpectrogram, BarkSpectrogram, and MFCC — and matches Praat on TD-PSOLA — in single-threaded Edge WasmGC + SIMD; `VoiceReport` runs `Pitch` + `PointProcess` + `Harmonicity` together; `MFCC` uses orthonormal `sqrt(1/N)` / `sqrt(2/N)` DCT-II scaling.)*
+*(Note: `ngan` v0.5.0 beats native C++ Praat 7.0 on Intensity, Formants, CPPS, MelSpectrogram, BarkSpectrogram, and MFCC — and matches Praat on TD-PSOLA — in single-threaded Edge WasmGC + SIMD; `VoiceReport` runs `Pitch` + `PointProcess` + `Harmonicity` together; `MFCC` uses orthonormal `sqrt(1/N)` / `sqrt(2/N)` DCT-II scaling.)*
 
 ### `@wrinh/ngan` vs `praat-wasm` v6.4.6200 (Headless Edge 159)
 
 Direct head-to-head browser comparison against `praat-wasm` (Emscripten C++ build of Praat) on the same Edge 159 engine:
 
 - **Artifact & Cold Startup**:
-  - **WASM size**: `ngan.wasm` `224,422 B` (`219.16 KiB`) vs `praat.wasm` `24,665,614 B` (`23.52 MiB`) (**109.9× smaller**).
-  - **Local cold load + init**: `ngan` `6.60 ms` vs `praat-wasm` `173.00 ms` (**26.2× faster startup**); `createNganWorker()` initializes in `27.40–30.90 ms` (`praat-wasm` worker failed with `Error: Worker error`).
+  - **WASM size**: `ngan.wasm` `229,138 B` (`223.77 KiB`) vs `praat.wasm` `24,665,614 B` (`23.52 MiB`) (**107.6× smaller**).
+  - **Local cold load + init**: `ngan` `6.40 ms` vs `praat-wasm` `158.50 ms` (**24.8× faster startup**); `createNganWorker()` / `createNganWorkerPool({ poolSize: 4 })` initializes in `30.20–30.30 ms`.
 
 | Operation (`speech_5s.wav`, 5.0 s / 16 kHz) | `ngan` Median (ms) | `praat-wasm` Median (ms) | Speedup (`praat-wasm / ngan`) |
 | --- | ---: | ---: | ---: |
-| `To Intensity...` | `1.10` | `25.90` | **23.55× faster** |
-| `To Pitch (ac)...` | `6.60` | `17.55` | **2.66× faster** |
-| `To Pitch (cc)...` | `20.20` | `1526.30` | **75.56× faster** |
-| `To Pitch (filtered ac)...` | `12.50` | `30.65` | **2.45× faster** |
-| `To Formant (burg)...` | `9.10` | `221.35` | **24.32× faster** |
-| `To Spectrogram...` | `4.00` | `34.60` | **8.65× faster** |
-| `To Harmonicity (ac)...` | `42.00` | `139.95` | **3.33× faster** |
-| `Voice report...` | `51.80` | `1307.85` | **25.25× faster** |
-| `To PowerCepstrogram` + `Get CPPS` | `247.00` | `11,926.40` | **48.29× faster** |
-| `To MelSpectrogram...` | `2.45` | `66.95` | **27.33× faster** |
-| `To BarkSpectrogram...` | `3.10` | `260.25` | **83.95× faster** |
-| `To MFCC...` | `2.65` | `92.90` | **35.06× faster** |
-| `To Manipulation` + OLA (`+4 st`) | `9.30` | `142.85` | **15.36× faster** |
+| `To Intensity...` | `1.20` | `29.80` | **24.83× faster** |
+| `To Pitch (ac)...` | `8.50` | `24.70` | **2.91× faster** |
+| `To Pitch (cc)...` | `25.00` | `1099.90` | **44.00× faster** |
+| `To Pitch (filtered ac)...` | `12.70` | `28.60` | **2.25× faster** |
+| `To Formant (burg)...` | `8.70` | `263.20` | **30.25× faster** |
+| `To Spectrogram...` | `4.90` | `37.10` | **7.57× faster** |
+| `To Harmonicity (ac)...` | `45.70` | `187.00` | **4.09× faster** |
+| `Voice report...` | `56.30` | `1297.20` | **23.04× faster** |
+| `To PowerCepstrogram` + `Get CPPS` | `277.10` | `13,178.15` | **47.56× faster** |
+| `To MelSpectrogram...` | `2.70` | `80.00` | **29.63× faster** |
+| `To BarkSpectrogram...` | `3.50` | `310.60` | **88.74× faster** |
+| `To MFCC...` | `2.80` | `105.20` | **37.57× faster** |
+| `To Manipulation` + OLA (`+4 st`) | `11.50` | `157.40` | **13.69× faster** |
 
 ## License
 

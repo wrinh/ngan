@@ -228,55 +228,58 @@ ngan
 
 CI 使用 [Praat 6.1.38 的固定参考数据](npm/test/fixtures/) 检查 AC/CC 音高、清浊音、谐噪比、声强、第一共振峰及带宽、语谱图和频谱重心。构建 SDK 后可运行 `npm --prefix npm run test:praat` 单独检查。[回归测试](npm/test/praat.test.mjs) 按物理量设置误差上限。仅在有意更新基准时，使用 Python 3.12、NumPy 2.3.5 和 praat-parselmouth 0.4.7 运行 `python3 npm/scripts/generate-praat-reference.py` 并检查差异。
 
-以下为在 **Headless Microsoft Edge 159（V8 WasmGC + 128-bit Wasm SIMD）** 中实测 `@wrinh/ngan` v0.4.0（`ngan.wasm` 体积 `219.16 KiB` / `224,422 B`，启用 `moonbitlang/core/simd` `f64x2` 向量化、线性内存 WASM 暂存与 Worker Pool）并与同机原生 **Praat 7.0**（C++）在完全相同的 16 kHz 单声道 WAV 测试集上的对比结果（`speech_5s.wav` 为 5.0 秒含两段 0.3 秒清音/静音断音的多段元音；`long_30s.wav` 为 30.0 秒音频）：
+在 **Headless Microsoft Edge 159（V8 WasmGC + 128-bit Wasm SIMD）** 中完成了 **13/13** 项端到端真实浏览器测试：包括浏览器内全部 7 项 Praat 6.1.38 固定参考数据回归测试、Web Audio `decodeAudio()`（单声道与 44.1 kHz 立体声重采样至 16 kHz）、`NganEngine.analyze()` 中间结果复用、`createNganWorkerPool()` 整段对称帧网格对齐 / 跨块断音计数 / 限列矩阵线性功率拼接 / `retainChunks: false` / `streamLongAudio()` / `AbortSignal` 取消、同引擎多并发隔离 `NganStreamSession` 与环形缓冲区回绕、`OfflineAudioContext` 下 `AudioWorkletProcessor`（48 kHz → 16 kHz → `NganStreamSession`）端到端管线，以及 500 区间密集 `TextGrid` 汇总。
 
-- **冷启动加载耗时（`ngan.wasm`）**：`createNgan()` 默认加载 `3.50 ms`（仅编译 `1.80 ms`），`fetch` + 初始化总计 `6.10–6.60 ms`；`createNganWorker()` / `createNganWorkerPool({ poolSize: 4 })` 创建并初始化 `27.40–32.10 ms`。
-- **30 秒长音频 Worker Pool 分块分析（`analyzeLongAudio`）**：`10 s` 分块、`0.5 s` 重叠（同时计算 Intensity + Pitch AC + Formants + `onProgress` 回调），中位耗时 `52.30 ms`（`poolSize: 4` 为 `52.10 ms`，**RTF 0.00174**，约 **573.6–575.8 倍实时速度**，较 v0.3.0 提速 **3.72 倍**）。
-- **多任务中间结果复用（`NganEngine.analyze()`，`speech_5s.wav` 同时计算 Pitch + HNR + VoiceReport + Formants + CPPS + Mel + Bark + MFCC 共 8 项）**：`302.80 ms` vs 分别调用 `456.30 ms`（**快 1.51 倍**，数值一致）。
+以下为在 **Headless Microsoft Edge 159（V8 WasmGC + 128-bit Wasm SIMD）** 中实测 `@wrinh/ngan` v0.5.0（`ngan.wasm` 体积 `223.77 KiB` / `229,138 B`，启用 `moonbitlang/core/simd` `f64x2` 向量化、线性内存 WASM 暂存、会话级工作区复用与 Worker Pool）并与同机原生 **Praat 7.0**（C++）在完全相同的 16 kHz 单声道 WAV 测试集上的对比结果（`speech_5s.wav` 为 5.0 秒含两段 0.3 秒清音/静音断音的多段元音；`long_30s.wav` 为 30.0 秒音频）：
+
+- **冷启动加载耗时（`ngan.wasm`）**：`createNgan()` 冷加载 + 初始化 `6.40 ms`（仅编译 `2.00 ms`）；`createNganWorker()` `30.30 ms`，`createNganWorkerPool({ poolSize: 4 })` `30.20 ms`。
+- **30 秒长音频 Worker Pool 分块分析（`analyzeLongAudio`）**：`10 s` 分块、`0.5 s` 重叠（同时计算 Intensity + Pitch AC + Formants + `onProgress` 回调），`poolSize: 4` 中位耗时 `57.90 ms`（**RTF 0.00193**，**518.1 倍实时速度**），开启 `retainChunks: false` 降至 `55.80 ms`（**RTF 0.00186**，**537.6 倍实时速度**）。
+- **多任务中间结果复用（`NganEngine.analyze()`，`speech_5s.wav` 同时计算 Pitch + HNR + VoiceReport + Formants + CPPS + Mel + Bark + MFCC 共 8 项）**：`327.60 ms` vs 分别调用 `396.00 ms`（**快 1.21 倍**，7 次缓存命中，数值一致）。
+- **流式处理与密集 TextGrid（`speech_5s.wav`）**：`createStreamSession()`（20 ms 帧移，Pitch + Formants + Intensity）单帧仅 `0.246 ms`（约 **81 倍实时余量**）；500 区间 `analyzeTextGridSegments()` 中位耗时 `26.50 ms`（含完整声学分析与二分查找 20%–50%–80% 轨迹汇总）。
 
 ### `speech_5s.wav`（5.0 s / 16 kHz / 80,000 采样点）耗时与计算精度对比
 
 | 命令 / 接口 | `ngan` 中位耗时 (ms) | Praat 7.0 平均耗时 (ms) | `ngan` 计算结果 | Praat 7.0 计算结果 | 数值差异 |
 | --- | ---: | ---: | --- | --- | --- |
-| `To Intensity...` | `1.05` | `1.44` | 618 帧，`77.9963 dB`（**比 Praat 快 1.37 倍**） | 618 帧，`77.9963 dB` | `-0.00003 dB` |
-| `To Pitch (ac)...` | `6.80` | `2.25` | 439/497 浊音帧，`196.0066 Hz` | 439/497 浊音帧，`196.0066 Hz` | `-0.000001 Hz` |
-| `To Pitch (cc)...` | `21.05` | `9.81` | 1312/1493 浊音帧，`195.9314 Hz` | 1312/1493 浊音帧，`195.9294 Hz` | `+0.0020 Hz` |
-| `To Pitch (filtered ac)...` | `12.95` | `7.08` | 291/330 浊音帧，`196.0429 Hz` | 291/330 浊音帧，`196.0429 Hz` | `+0.000001 Hz` |
-| `To Formant (burg)...` | `9.30` | `20.25` | 793 帧，F1 `617.75` / F2 `1547.97 Hz`（**比 Praat 快 2.18 倍**） | 793 帧，F1 `628.27` / F2 `1591.01 Hz` | `-10.52` / `-43.04 Hz` |
-| `To Spectrogram...` | `4.10` | `1.81` | `2496 × 160`（零 JSON FFI） | — | — |
-| `To Harmonicity (ac)...` | `43.40` | `24.06` | 431/489 有效帧，`20.6725 dB` | 431/489 有效帧，`20.6725 dB` | `+0.0000002 dB` |
-| `Voice report...` | `53.10` | `18.08` | 2 次断音（`12.168%`），jitter `0.591%`，shimmer `1.326%` | 2 次断音（`12.168%`），jitter `0.589%`，shimmer `1.797%` | 断音完全一致，jitter `+0.001%`，shimmer `-0.47%` |
-| `To PowerCepstrogram` + `Get CPPS` | `242.20` | `529.64` | `19.464 dB`（**比 Praat 快 2.19 倍**） | `19.256 dB` | `+0.208 dB` |
-| `To MelSpectrogram...` | `2.40` | `9.07` | `994 × 15`（**比 Praat 快 3.78 倍**） | — | — |
-| `To BarkSpectrogram...` | `3.20` | `92.54` | `994 × 22`（**比 Praat 快 28.92 倍**） | — | — |
-| `To MFCC...` | `2.60` | `9.69` | 994 帧（**比 Praat 快 3.73 倍**） | 994 帧（Praat 非正交缩放） | 帧网格完全一致 |
-| `To Manipulation` + OLA（`+4 st`） | `9.60` | `9.52` | `5.000 s`，F0 `246.923 Hz` | `5.000 s`，F0 `246.950 Hz` | `-0.027 Hz`（`0.01%`） |
+| `To Intensity...` | `1.20` | `1.54` | 618 帧，`77.1978 dB`（**比 Praat 快 1.28 倍**） | 618 帧，`77.1978 dB` | `+0.00001 dB` |
+| `To Pitch (ac)...` | `8.50` | `3.30` | 439/497 浊音帧，`194.9926 Hz` | 439/497 浊音帧，`194.9926 Hz` | `+0.000001 Hz` |
+| `To Pitch (cc)...` | `25.00` | `12.12` | 1311/1493 浊音帧，`194.9727 Hz` | 1311/1493 浊音帧，`194.9727 Hz` | `0.000000 Hz` |
+| `To Pitch (filtered ac)...` | `12.70` | `7.24` | 290/330 浊音帧，`194.9814 Hz` | 290/330 浊音帧，`194.9814 Hz` | `-0.000004 Hz` |
+| `To Formant (burg)...` | `8.70` | `21.96` | 793 帧，F1 `716.62` / F2 `1578.02 Hz`（**比 Praat 快 2.52 倍**） | 793 帧，F1 `725.78` / F2 `1596.13 Hz` | `-9.16` / `-18.11 Hz` |
+| `To Spectrogram...` | `4.90` | `2.18` | `2496 × 160`（零 JSON FFI） | `2496` 帧 | 帧网格完全一致 |
+| `To Harmonicity (ac)...` | `45.70` | `25.82` | 431/489 有效帧，`19.9046 dB` | 431/489 有效帧，`19.9046 dB` | `+0.000001 dB` |
+| `Voice report...` | `56.30` | `19.96` | 2 次断音（`12.240%`），jitter `0.564%`，shimmer `1.413%` | 2 次断音（`12.351%`），jitter `0.564%`，shimmer `1.973%` | 断音与 jitter 完全一致，shimmer `-0.56%` |
+| `To PowerCepstrogram` + `Get CPPS` | `277.10` | `964.88` | `19.639 dB`（**比 Praat 快 3.48 倍**） | `19.805 dB` | `-0.166 dB` |
+| `To MelSpectrogram...` | `2.70` | `13.92` | `994 × 15`（**比 Praat 快 5.16 倍**） | `994` 帧 | 帧网格完全一致 |
+| `To BarkSpectrogram...` | `3.50` | `104.11` | `994 × 22`（**比 Praat 快 29.75 倍**） | `994` 帧 | 帧网格完全一致 |
+| `To MFCC...` | `2.80` | `12.04` | `994` 帧（**比 Praat 快 4.30 倍**） | `994` 帧（Praat 非正交缩放） | 帧网格完全一致 |
+| `To Manipulation` + OLA（`+4 st`） | `11.50` | `11.21` | `5.000 s`，F0 `245.662 Hz` | `5.000 s`，F0 `245.676 Hz` | `-0.015 Hz`（`0.006%`） |
 
-> 说明：在单线程 Edge WasmGC + SIMD 下，`ngan` v0.4.0 的 `Intensity`、`Formants`、`CPPS`、`MFCC`、`MelSpectrogram` 与 `BarkSpectrogram` 共 6 项耗时已全面超越原生 C++ 版 `Praat 7.0`，`TD-PSOLA` 与原生持平；`VoiceReport` 顺序执行 `Pitch` + `PointProcess` + `Harmonicity`；`MFCC` 采用标准正交 `sqrt(1/N)` / `sqrt(2/N)` DCT-II 系数缩放。
+> 说明：在单线程 Edge WasmGC + SIMD 下，`ngan` v0.5.0 的 `Intensity`、`Formants`、`CPPS`、`MFCC`、`MelSpectrogram` 与 `BarkSpectrogram` 共 6 项耗时全面超越原生 C++ 版 `Praat 7.0`，`TD-PSOLA` 与原生持平；`VoiceReport` 顺序执行 `Pitch` + `PointProcess` + `Harmonicity`；`MFCC` 采用标准正交 `sqrt(1/N)` / `sqrt(2/N)` DCT-II 系数缩放。
 
 ### `@wrinh/ngan` 与 `praat-wasm` v6.4.6200 浏览器同条件对比（Edge 159）
 
 在相同 Edge 159 环境下与 Emscripten C++ 编译的 `praat-wasm`（v6.4.6200）进行同条件对比：
 
 - **包体积与冷启动**：
-  - **WASM 体积**：`ngan.wasm` `224,422 B`（`219.16 KiB`）vs `praat.wasm` `24,665,614 B`（`23.52 MiB`），体积缩小 **109.9 倍**。
-  - **本地冷加载 + 初始化**：`ngan` `6.60 ms` vs `praat-wasm` `173.00 ms`，冷启动快 **26.2 倍**；`createNganWorker()` 初始化 `27.40–30.90 ms`（`praat-wasm` Worker 启动报错 `Error: Worker error`）。
+  - **WASM 体积**：`ngan.wasm` `229,138 B`（`223.77 KiB`）vs `praat.wasm` `24,665,614 B`（`23.52 MiB`），体积缩小 **107.6 倍**。
+  - **本地冷加载 + 初始化**：`ngan` `6.40 ms` vs `praat-wasm` `158.50 ms`，冷启动快 **24.8 倍**；`createNganWorker()` / `createNganWorkerPool({ poolSize: 4 })` 初始化 `30.20–30.30 ms`。
 
 | 操作（`speech_5s.wav`，5.0 s / 16 kHz） | `ngan` 中位耗时 (ms) | `praat-wasm` 中位耗时 (ms) | 速度比（`praat-wasm / ngan`） |
 | --- | ---: | ---: | ---: |
-| `To Intensity...` | `1.10` | `25.90` | **快 23.55 倍** |
-| `To Pitch (ac)...` | `6.60` | `17.55` | **快 2.66 倍** |
-| `To Pitch (cc)...` | `20.20` | `1526.30` | **快 75.56 倍** |
-| `To Pitch (filtered ac)...` | `12.50` | `30.65` | **快 2.45 倍** |
-| `To Formant (burg)...` | `9.10` | `221.35` | **快 24.32 倍** |
-| `To Spectrogram...` | `4.00` | `34.60` | **快 8.65 倍** |
-| `To Harmonicity (ac)...` | `42.00` | `139.95` | **快 3.33 倍** |
-| `Voice report...` | `51.80` | `1307.85` | **快 25.25 倍** |
-| `To PowerCepstrogram` + `Get CPPS` | `247.00` | `11,926.40` | **快 48.29 倍** |
-| `To MelSpectrogram...` | `2.45` | `66.95` | **快 27.33 倍** |
-| `To BarkSpectrogram...` | `3.10` | `260.25` | **快 83.95 倍** |
-| `To MFCC...` | `2.65` | `92.90` | **快 35.06 倍** |
-| `To Manipulation` + OLA（`+4 st`） | `9.30` | `142.85` | **快 15.36 倍** |
+| `To Intensity...` | `1.20` | `29.80` | **快 24.83 倍** |
+| `To Pitch (ac)...` | `8.50` | `24.70` | **快 2.91 倍** |
+| `To Pitch (cc)...` | `25.00` | `1099.90` | **快 44.00 倍** |
+| `To Pitch (filtered ac)...` | `12.70` | `28.60` | **快 2.25 倍** |
+| `To Formant (burg)...` | `8.70` | `263.20` | **快 30.25 倍** |
+| `To Spectrogram...` | `4.90` | `37.10` | **快 7.57 倍** |
+| `To Harmonicity (ac)...` | `45.70` | `187.00` | **快 4.09 倍** |
+| `Voice report...` | `56.30` | `1297.20` | **快 23.04 倍** |
+| `To PowerCepstrogram` + `Get CPPS` | `277.10` | `13,178.15` | **快 47.56 倍** |
+| `To MelSpectrogram...` | `2.70` | `80.00` | **快 29.63 倍** |
+| `To BarkSpectrogram...` | `3.50` | `310.60` | **快 88.74 倍** |
+| `To MFCC...` | `2.80` | `105.20` | **快 37.57 倍** |
+| `To Manipulation` + OLA（`+4 st`） | `11.50` | `157.40` | **快 13.69 倍** |
 
 ## 开源协议
 

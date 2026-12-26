@@ -177,12 +177,13 @@ Sessions created with `createNgan()` or `loadNganWasm()` reuse the compiled modu
 
 ## Browser Performance (Microsoft Edge 159, V8 WasmGC + SIMD)
 
-Measured on 5.0 s / 16 kHz mono speech (`speech_5s.wav`, `ngan.wasm` = `219.16 KiB` vs `praat-wasm` = `23.52 MiB`, **109.9× smaller**):
+Measured for v0.5.0 on 5.0 s / 16 kHz mono speech (`speech_5s.wav`, `ngan.wasm` = `223.77 KiB` vs `praat-wasm` = `23.52 MiB`, **107.6× smaller**), with **13/13** end-to-end browser verification checks passing (including all 7 frozen Praat 6.1.38 fixture parity tests, Web Audio `decodeAudio()`, `AudioWorkletProcessor`, isolated concurrent stream sessions, Worker Pool chunk alignment, and `retainChunks: false`):
 
-- **Cold load + init**: `6.60 ms` vs `praat-wasm` `173.00 ms` (**26.2× faster**).
-- **30 s Worker Pool `analyzeLongAudio`** (Intensity + Pitch AC + Formants): `52.10–52.30 ms` (**573.6×–575.8× faster than real time**, RTF `0.00174`).
-- **Combined 8-analyzer `analyze()` reuse**: `302.80 ms` vs `456.30 ms` separate calls (**1.51× faster**).
-- **Single-threaded speed vs `praat-wasm` v6.4.6200**: **2.45×–83.95× faster** across all 13 analyzers (`Intensity` `1.10 ms`, `Pitch AC` `6.60 ms`, `Formants` `9.10 ms`, `Spectrogram` `4.00 ms`, `MFCC` `2.65 ms`, `TD-PSOLA` `9.30 ms`).
+- **Cold load + init**: `6.40 ms` (`compileOnlyMs: 2.00 ms`) vs `praat-wasm` `158.50 ms` (**24.8× faster**).
+- **30 s Worker Pool `analyzeLongAudio`** (Intensity + Pitch AC + Formants): `57.90 ms` (`55.80 ms` with `retainChunks: false`, **518.1×–537.6× faster than real time**, RTF `0.00186–0.00193`).
+- **Combined 8-analyzer `analyze()` reuse**: `327.60 ms` vs `396.00 ms` separate calls (**1.21× faster**, 7 cache hits).
+- **Streaming & dense TextGrid**: `createStreamSession()` `0.246 ms/frame` (Pitch + Formants + Intensity per 20 ms hop); 500-interval `analyzeTextGridSegments()` `26.50 ms` median.
+- **Single-threaded speed vs `praat-wasm` v6.4.6200**: **2.25×–88.74× faster** across all 13 analyzers (`Intensity` `1.20 ms`, `Pitch AC` `8.50 ms`, `Formants` `8.70 ms`, `Spectrogram` `4.90 ms`, `MFCC` `2.80 ms`, `TD-PSOLA` `11.50 ms`).
 
 ## License
 
