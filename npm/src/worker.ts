@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 ngan contributors
 
-import { mergeChunkAnalyses, planAudioChunks } from './chunked.js';
+import { mergeChunkAnalyses, mergeChunkStream, planAudioChunks } from './chunked.js';
 import { compileNganWasmModule, resolveWasmBytes } from './loader.js';
 import type {
   AcousticAnalysis,
@@ -871,6 +871,15 @@ export class NganWorkerPool {
     }
     if (options.signal?.aborted) {
       throw createAbortError();
+    }
+
+    if (options.retainChunks === false && options.mergeResults !== false) {
+      // Bound out-of-order replies using the same backpressure as streaming.
+      return mergeChunkStream(
+        this.streamLongAudio(samples, sampleRate, options),
+        sampleRate,
+        sampleRate > 0 ? samples.length / sampleRate : 0,
+      );
     }
 
     const {

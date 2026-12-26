@@ -14,11 +14,50 @@
 /// Levinson-style update keeps all poles inside the unit circle
 /// (|k_m| <= 1).
 pub fn burg_lpc(x : FixedArray[Double], order~ : Int32) -> FixedArray[Double] {
-  let n = x.length()
   let a : FixedArray[Double] = FixedArray::make(order + 1, 0.0)
+  BurgPlan::new(x.length(), order~).solve(x, a)
+  a
+}
+
+///|
+/// Scratch for repeated Burg solves at one frame size and order.
+/// The mutable prediction buffers must be used by only one caller at a time.
+struct BurgPlan {
+  n : Int32
+  order : Int32
+  forward : FixedArray[V128]
+  backward : FixedArray[V128]
+  prev : FixedArray[Double]
+}
+
+///|
+pub fn BurgPlan::new(n : Int32, order~ : Int32) -> BurgPlan {
+  let pairs = (n - 1).max(0) / 2
+  let zero = @simd.f64x2_splat(0.0)
+  {
+    n,
+    order,
+    forward: FixedArray::make(pairs, zero),
+    backward: FixedArray::make(pairs, zero),
+    prev: FixedArray::make(order + 1, 0.0),
+  }
+}
+
+///|
+/// Write all order + 1 error-filter coefficients into caller-owned storage.
+pub fn BurgPlan::solve(
+  self : BurgPlan,
+  x : FixedArray[Double],
+  a : FixedArray[Double],
+) -> Unit {
+  let { n, order, forward: f_v, backward: b_v, prev, } = self
+  guard x.length() == n && a.length() == order + 1 else {
+    abort("BurgPlan: mismatched input or coefficient buffer length")
+  }
   a[0] = 1.0
   if order < 1 || n < order + 1 {
-    return a
+    a.fill(0.0, start=1)
+    return
   }
   // Aligned V128 forward/backward prediction error buffers:
   // at stage m, f_v[j] = [f_{m-1}[m + 2j], f_{m-1}[m + 2j + 1]],
@@ -26,8 +65,6 @@ pub fn burg_lpc(x : FixedArray[Double], order~ : Int32) -> FixedArray[Double] {
   let mut len = n - 1
   let mut pairs = len / 2
   let zero_v = @simd.f64x2_splat(0.0)
-  let f_v : FixedArray[V128] = FixedArray::make(pairs, zero_v)
-  let b_v : FixedArray[V128] = FixedArray::make(pairs, zero_v)
   for j in 0..<pairs {
     let i0 = 2 * j
     f_v[j] = @simd.f64x2_replace_lane(
@@ -39,7 +76,6 @@ pub fn burg_lpc(x : FixedArray[Double], order~ : Int32) -> FixedArray[Double] {
   }
   let mut f_tail = if (len & 1) == 1 { x[n - 1] } else { 0.0 }
   let mut b_tail = if (len & 1) == 1 { x[n - 2] } else { 0.0 }
-  let prev : FixedArray[Double] = FixedArray::make(order + 1, 0.0)
   for m in 1..<=order {
     let mut num0 = zero_v
     let mut num1 = zero_v
@@ -92,7 +128,7 @@ pub fn burg_lpc(x : FixedArray[Double], order~ : Int32) -> FixedArray[Double] {
     if k < -1.0 {
       k = -1.0
     }
-    for i in 0..<=order {
+    for i in 1..<m {
       prev[i] = a[i]
     }
     // a_m[i] = a_{m-1}[i] - k * a_{m-1}[m-i] for i = 1..m-1; a_m[m] = -k.
@@ -134,5 +170,4 @@ pub fn burg_lpc(x : FixedArray[Double], order~ : Int32) -> FixedArray[Double] {
       }
     }
   }
-  a
 }

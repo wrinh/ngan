@@ -115,6 +115,26 @@ pub fn intensity(
   subtract_mean~ : Bool = true,
   span? : @types.AnalysisSpan,
 ) -> @types.IntensityTier {
+  intensity_core(
+    samples,
+    sample_rate~,
+    min_pitch~,
+    time_step~,
+    subtract_mean~,
+    span?,
+  )
+}
+
+///|
+fn intensity_core(
+  samples : FixedArray[Double],
+  sample_rate~ : Double,
+  min_pitch~ : Double,
+  time_step~ : Double,
+  subtract_mean~ : Bool,
+  span? : @types.AnalysisSpan,
+  buffers? : FrameBuffers,
+) -> @types.IntensityTier {
   let nx = samples.length()
   if nx == 0 || sample_rate <= 0.0 || min_pitch <= 0.0 {
     return { t1: 0.0, dt: 0.0, values: FixedArray::make(0, 0.0), }
@@ -127,7 +147,17 @@ pub fn intensity(
   if half < 1 {
     return { t1: 0.0, dt: 0.0, values: FixedArray::make(0, 0.0), }
   }
-  let window = @dsp.kaiser_window(nwin, beta=2.0 * @math.PI * @math.PI + 0.5)
+  let window = if buffers is Some(b) &&
+    b.intensity_window is Some(w) &&
+    w.length() == nwin {
+    w
+  } else {
+    let w = @dsp.kaiser_window(nwin, beta=2.0 * @math.PI * @math.PI + 0.5)
+    if buffers is Some(b) {
+      b.intensity_window = Some(w)
+    }
+    w
+  }
   let centre = half // window centre index
   let dur = nx.to_double() / sample_rate
   guard short_term_analysis(dur, physical_window, dt, span?) is Some(sa) else {

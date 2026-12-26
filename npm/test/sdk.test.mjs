@@ -3,7 +3,9 @@
 
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
 import vm from 'node:vm';
+import ts from 'typescript';
 
 import {
   createNgan,
@@ -106,6 +108,23 @@ function makeNoiseVowel(f1, f2, bw, fs, duration) {
 }
 
 const enginePromise = createNgan();
+
+test('WASM exports match the published SDK names, kinds and parameter counts', async () => {
+  const { exports } = await enginePromise;
+  const declarations = readFileSync(new URL('../dist/types.d.ts', import.meta.url), 'utf8');
+  const source = ts.createSourceFile('types.d.ts', declarations, ts.ScriptTarget.Latest);
+  const api = source.statements.find(node =>
+    ts.isInterfaceDeclaration(node) && node.name.text === 'NganWasmExports');
+  assert.ok(api);
+  assert.deepEqual(Object.keys(exports).sort(), api.members.map(m => m.name.text).sort());
+  assert.ok(exports.memory instanceof WebAssembly.Memory);
+  for (const member of api.members) {
+    if (!ts.isMethodSignature(member)) continue;
+    const name = member.name.text;
+    assert.equal(typeof exports[name], 'function', name);
+    assert.equal(exports[name].length, member.parameters.length, name);
+  }
+});
 
 test('analyzeIntensity matches Praat 220 Hz sine SPL', async () => {
   const engine = await enginePromise;
@@ -434,6 +453,26 @@ test('sessions on one engine keep independent samples, hop counters and analysis
   assert.deepEqual(first.getRecentSamples(), Float64Array.of(4, 5));
 });
 
+test('sliding windows match fresh analysis after wrapping, history reads and silence', async () => {
+  const engine = await enginePromise;
+  const fs = 16000;
+  const session = engine.createStreamSession({
+    sampleRate: fs, windowDurationSeconds: 0.08, historyDurationSeconds: 0.11,
+    hopDurationSeconds: 0.08,
+  });
+  const center = values => values[Math.floor(values.length / 2)];
+  for (const x of [makeVowel(180, 190, fs, 0.08), new Float64Array(1280),
+    makeSine(310, fs, 0.08), makeVowel(230, 250, fs, 0.08)]) {
+    const [frame] = session.pushSamples(x);
+    const { frequency, strength } = center(engine.analyzePitch(x, fs).frames);
+    assert.deepEqual(frame.pitch, { frequency, strength });
+    assert.equal(frame.intensityDb, center(engine.analyzeIntensity(x, fs).values));
+    assert.deepEqual(frame.formants, center(engine.analyzeFormants(x, fs).frames).formants);
+    assert.deepEqual(session.getRecentSamples(0.08), x);
+    assert.deepEqual(session.analyzeLatestFrame(), frame);
+  }
+});
+
 test('AudioWorklet processor downsamples 48 kHz stereo to 16 kHz mono hops cleanly', async () => {
   const engine = await enginePromise;
   const posted = [];
@@ -670,6 +709,26 @@ test('chunked frames use the same symmetric grid as a single analysis', async ()
   }
 });
 
+test('CC includes the preceding sample when a frame is exactly on a chunk boundary', async () => {
+  const engine = await enginePromise;
+  const fs = 16000;
+  const x = Float64Array.from({ length: fs / 2 }, (_, i) => {
+    const t = i / fs;
+    return 0.5 * Math.sin(2 * Math.PI * (170 + 50 * t) * t)
+      + 0.01 * Math.sin(2 * Math.PI * (1770 + 490 * t) * t);
+  });
+  const options = {
+    ...chunkOptions, chunkDurationSeconds: 0.125, overlapDurationSeconds: 0,
+    pitch: { method: 'cc', pitchFloor: 100, timeStep: 0.005 },
+    harmonicity: { method: 'cc', minPitch: 100, timeStep: 0.005 },
+  };
+  const full = engine.analyze(x, fs, options);
+  const merged = await engine.analyzeLongAudio(x, fs, options);
+  assert.equal(full.pitch.frames[23].time, options.chunkDurationSeconds);
+  assert.deepEqual(merged.pitch.frames.map(f => f.frequency), full.pitch.frames.map(f => f.frequency));
+  assert.deepEqual(merged.harmonicity.values, full.harmonicity.values);
+});
+
 function assertMatrixMatches(actual, expected) {
   assert.equal(actual.numberOfTimeFrames, expected.numberOfTimeFrames);
   assert.equal(actual.dt, expected.dt);
@@ -721,6 +780,44 @@ test('worker chunks preserve capped Mel, Bark and cepstral matrices on a short l
       assertMatrixMatches(actual[key], ref[key]);
     }
     assertMatrixMatches(actual.cpps.cepstrogram, ref.cpps.cepstrogram);
+  } finally {
+    await pool.terminate();
+  }
+});
+
+test('retainChunks=false writes matrices in order without changing results or callbacks', async () => {
+  const engine = await enginePromise;
+  const pool = await createNganWorkerPool({ poolSize: 2 });
+  try {
+    const fs = 11025;
+    const x = makeVowel(180, 240, fs, 0.83);
+    const opts = {
+      ...chunkOptions, chunkDurationSeconds: 0.2, overlapDurationSeconds: 0.04,
+      pitch: true, intensity: true, mfcc: true, voiceReport: true, spectral: true,
+      spectrogram: true, melSpectrogram: { maxTimeColumns: 13 },
+      barkSpectrogram: { maxTimeColumns: 1 },
+      cpps: { includeCepstrogram: true, timeStep: 0.01, maxTimeColumns: 17 },
+    };
+    const expected = await engine.analyzeLongAudio(x, fs, opts);
+    assert.equal(expected.chunks.length, 5);
+    for (const client of [engine, pool]) {
+      const seen = [];
+      const actual = await client.analyzeLongAudio(x, fs, {
+        ...opts, retainChunks: false, onChunk: chunk => seen.push(chunk),
+      });
+      assert.deepEqual(actual, { ...expected, chunks: [] });
+      assert.deepEqual(seen.map(c => c.chunkIndex), [0, 1, 2, 3, 4]);
+      assert.deepEqual(seen[0].spectrogram.power, expected.chunks[0].spectrogram.power);
+      const abort = new AbortController();
+      await assert.rejects(client.analyzeLongAudio(x, fs, {
+        ...opts, retainChunks: false, signal: abort.signal, onChunk: () => abort.abort(),
+      }), { name: 'AbortError' });
+    }
+    const raw = await engine.analyzeLongAudio(x, fs, {
+      ...chunkOptions, spectrogram: true, retainChunks: false, mergeResults: false,
+    });
+    assert.equal(raw.chunks.length, 1);
+    assert.equal(raw.spectrogram, undefined);
   } finally {
     await pool.terminate();
   }

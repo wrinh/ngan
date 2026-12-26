@@ -50,7 +50,8 @@
     "build:wasm": "node ./scripts/copy-wasm.mjs --build",
     "build:ts": "tsc -p tsconfig.json",
     "build": "npm run build:wasm && npm run build:ts",
-    "test": "node --test ./test/sdk.test.mjs",
+    "test": "node --test ./test/sdk.test.mjs ./test/praat.test.mjs",
+    "test:praat": "node --test ./test/praat.test.mjs",
     "prepublishOnly": "npm run build && npm test"
   },
   "engines": {

@@ -2,7 +2,7 @@
 // Copyright (C) 2026 ngan contributors
 
 // Praat `To Pitch (cc)...`: forward cross-correlation pitch tracker
-// (`FCC_NORMAL` method in fon/Sound_to_Pitch.cpp).
+// (`FCC_NORMAL` for pitch and `FCC_ACCURATE` for harmonicity).
 
 ///|
 /// Shared forward cross-correlation pitch/harmonicity core.
@@ -26,6 +26,7 @@ fn pitch_cc_core(
   voiced_unvoiced_cost~ : Double,
   periods_per_window~ : Double,
   auto_raise_candidates~ : Bool,
+  very_accurate~ : Bool = false,
   global_stats? : (Double, Double),
   span? : @types.AnalysisSpan,
 ) -> @types.PitchTier {
@@ -43,7 +44,11 @@ fn pitch_cc_core(
   } else {
     periods_per_window / pitch_floor / 4.0
   }
-  let n_tpl = @math.floor_int(periods_per_window * sample_rate / pitch_floor)
+  // Praat converts the physical window to an even template length before
+  // choosing the maximum lag (Sound_to_Pitch.cpp, FCC_NORMAL).
+  let dx = 1.0 / sample_rate
+  let template_dur = periods_per_window / pitch_floor
+  let n_tpl = 2 * (@math.floor_int(template_dur / dx) / 2 - 1)
   if n_tpl < 4 {
     return { t1: 0.0, dt: 0.0, frames: empty, }
   }
@@ -51,14 +56,15 @@ fn pitch_cc_core(
   if minimum_lag < 2 {
     minimum_lag = 2
   }
-  let maximum_lag = @math.floor_int(sample_rate / pitch_floor) + 2
+  let maximum_lag = (@math.floor_int(n_tpl.to_double() / periods_per_window) + 2).min(
+    n_tpl,
+  )
   if maximum_lag < minimum_lag + 2 {
     return { t1: 0.0, dt: 0.0, frames: empty, }
   }
-  let max_r_lag = maximum_lag + 32
-  let m_len = n_tpl + max_r_lag
+  let m_len = n_tpl + maximum_lag
   let dur = nx.to_double() / sample_rate
-  let window_dur = (periods_per_window + 1.0) / pitch_floor
+  let window_dur = 1.0 / pitch_floor + template_dur
   guard short_term_analysis(dur, window_dur, dt, span?) is Some(sa) else {
     return { t1: 0.0, dt: 0.0, frames: empty, }
   }
@@ -93,8 +99,8 @@ fn pitch_cc_core(
   let u : FixedArray[Double] = FixedArray::make(n_tpl, 0.0)
   let v : FixedArray[Double] = FixedArray::make(m_len, 0.0)
   let sq : FixedArray[Double] = FixedArray::make(m_len + 1, 0.0)
-  let cc : FixedArray[Double] = FixedArray::make(max_r_lag + 1, 0.0)
-  let rx : FixedArray[Double] = FixedArray::make(max_r_lag + 1, 0.0)
+  let cc : FixedArray[Double] = FixedArray::make(maximum_lag + 1, 0.0)
+  let rx : FixedArray[Double] = FixedArray::make(n_tpl + 1, 0.0)
   let all_cands : Array[Array[PitchCand]] = []
   let all_unvoiced : FixedArray[Double] = FixedArray::make(nframes, 0.0)
   let keep_limit = if octave_jump_cost == 0.0 && voiced_unvoiced_cost == 0.0 {
@@ -121,11 +127,12 @@ fn pitch_cc_core(
       mean /= (m_end - m_start + 1).to_double()
     }
     // Local peak around the frame centre (for the silence threshold).
-    let mut p_start = lo + 1 - halfnsamp_period
+    let peak_half = halfnsamp_period.min(n_tpl / 2)
+    let mut p_start = lo + 1 - peak_half
     if p_start < 0 {
       p_start = 0
     }
-    let mut p_end = lo + halfnsamp_period
+    let mut p_end = lo + peak_half
     if p_end > nx - 1 {
       p_end = nx - 1
     }
@@ -154,7 +161,13 @@ fn pitch_cc_core(
     }
     all_unvoiced[fi] = unvoiced_local
     // Fill signal window and prefix-sum of squares.
-    let start = lo + 1 - (n_tpl + maximum_lag) / 2
+    // Round the physical start time once, before indexing the slice.
+    let t = sa.origin + (sa.first + fi).to_double() * dt
+    let start_time = t - 0.5 * window_dur
+    let start = (@math.floor((start_time - 0.5 * dx) / dx) -
+      @math.floor(sa.offset * sample_rate + 0.5))
+      .to_int()
+      .max(0)
     sq[0] = 0.0
     if start >= 0 && start + m_len <= nx {
       for k in 0..<m_len {
@@ -173,12 +186,12 @@ fn pitch_cc_core(
     for k in 0..<n_tpl {
       u[k] = v[k]
     }
-    cc_plan.cross_correlation(u, n_tpl, v, m_len, cc, max_lag=max_r_lag)
+    cc_plan.cross_correlation(u, n_tpl, v, m_len, cc, max_lag=maximum_lag)
     rx[0] = 1.0
     let e_u = sq[n_tpl]
     if e_u > 1.0e-300 {
       let inv_sqrt_eu = 1.0 / e_u.sqrt()
-      for tau in 1..<=max_r_lag {
+      for tau in 1..<=maximum_lag {
         let e_v = sq[tau + n_tpl] - sq[tau]
         if e_v > 1.0e-300 {
           let inv_denom = inv_sqrt_eu / e_v.sqrt()
@@ -188,7 +201,7 @@ fn pitch_cc_core(
         }
       }
     } else {
-      for tau in 1..<=max_r_lag {
+      for tau in 1..<=maximum_lag {
         rx[tau] = 0.0
       }
     }
@@ -197,8 +210,9 @@ fn pitch_cc_core(
         rx,
         minimum_lag,
         maximum_lag,
-        halfwin=max_r_lag,
-        max_depth=70,
+        // rx[0..=n_tpl] includes the zero lag and the rightmost sinc tap.
+        halfwin=rx.length(),
+        max_depth=if very_accurate { 700 } else { 70 },
         sample_rate~,
         voicing_threshold~,
         pitch_floor~,

@@ -405,3 +405,36 @@ test "refine_peak converges accurately on asymmetric autocorrelation peaks" {
   assert_true(approx(lag_brent, best_x, 2.0e-4))
   assert_true(approx(val_brent, best_v, 1.0e-8))
 }
+
+///|
+test "stream contexts reuse workspaces but invalidate sample-dependent tiers" {
+  let fs = 16000.0
+  let x = sine_fa(1600, fs, 220.0, 0.5, 0.0)
+  let ctx = AnalysisContext::new(x, sample_rate=fs, reuse_buffers=true)
+  let old = ctx.pitch_ac()
+  let _ = ctx.intensity()
+  let _ = ctx.formants()
+  let scratch = ctx.buffers.unwrap()
+  let win = scratch.intensity_window.unwrap()
+  let ac = scratch.pitch.unwrap()
+  let form = scratch.formants.unwrap()
+
+  let second = sine_fa(1600, fs, 320.0, 0.1, 0.0)
+  second.blit_to(x, len=x.length())
+  ctx.clear_cache()
+  let fresh = ctx.pitch_ac()
+  let _ = ctx.intensity()
+  let _ = ctx.formants()
+  assert_true(approx(old.mean().unwrap(), 220.0, 0.5))
+  assert_true(approx(fresh.mean().unwrap(), 320.0, 0.5))
+  assert_true(physical_equal(win, scratch.intensity_window.unwrap()))
+  assert_true(physical_equal(ac.rplan, scratch.pitch.unwrap().rplan))
+  assert_true(physical_equal(ac.rx, scratch.pitch.unwrap().rx))
+  assert_true(physical_equal(form.burg, scratch.formants.unwrap().burg))
+  let _ = ctx.intensity(min_pitch=120.0)
+  let _ = ctx.pitch_ac(pitch_floor=100.0)
+  let _ = ctx.formants(max_num_formants=3)
+  assert_false(physical_equal(win, scratch.intensity_window.unwrap()))
+  assert_false(physical_equal(ac.rplan, scratch.pitch.unwrap().rplan))
+  assert_false(physical_equal(form.burg, scratch.formants.unwrap().burg))
+}

@@ -548,7 +548,7 @@ export interface AudioChunkAnalysisResult {
   /** Preserve these partial sums when passing capped chunks to `mergeChunkAnalyses`. */
   columnEdges?: Partial<Record<
     'spectrogram' | 'melSpectrogram' | 'barkSpectrogram' | 'cepstrogram',
-    { leading: number; prefix: Float64Array; lastCount: number }
+    { leading: number; prefix: Float64Array; lastCount: number; totalColumns?: number }
   >>;
   spectral?: SpectralAnalysis;
 }
@@ -563,6 +563,12 @@ export interface LongAudioAnalysisOptions {
   yieldBetweenChunks?: boolean;
   /** Stitch per-chunk results into continuous full-duration tiers (default `true`). */
   mergeResults?: boolean;
+  /**
+   * Keep individual chunks alongside merged tiers (default true).
+   * Set false to write matrices directly into the result and return an empty
+   * chunks array. Ignored when mergeResults is false. Callbacks still run.
+   */
+  retainChunks?: boolean;
   /** Allow transferring typed array buffers to a Web Worker when possible (default `false`). */
   transfer?: boolean;
   /** Optional abort signal to cancel long-audio analysis mid-stream. */
@@ -587,6 +593,7 @@ export interface LongAudioAnalysisResult {
   sampleRate: number;
   duration: number;
   totalChunks: number;
+  /** Empty when merging with retainChunks disabled. */
   chunks: AudioChunkAnalysisResult[];
   intensity?: IntensityTier;
   pitch?: PitchTier;

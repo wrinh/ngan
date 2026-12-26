@@ -334,3 +334,23 @@ test "analyze_segments tracks gliding F0, F1/F2 trajectories, and intensity diff
     0,
   )
 }
+
+///|
+test "interval frame bounds include all ties and require logarithmic lookups" {
+  let mut reads = 0
+  let (first, end) = interval_frame_range(1000000, 100.0, 101.0, i => {
+    reads += 1
+    (i / 2).to_double()
+  })
+  assert_eq((first, end), (200, 204))
+  assert_true(reads <= 40)
+  let times : FixedArray[Double] = [0.01, 0.02, 0.02, 0.021, 0.03, 0.04]
+  for a in [-1.0, 0.02, 0.021, 0.03, 0.04, 0.05] {
+    for b in [0.04, 0.03, 0.021, 0.02, 0.0] {
+      let (lo, hi) = interval_frame_range(times.length(), a, b, i => times[i])
+      for i in 0..<times.length() {
+        assert_eq(i >= lo && i < hi, times[i] >= a && times[i] <= b)
+      }
+    }
+  }
+}

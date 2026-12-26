@@ -134,6 +134,7 @@ const controller = new AbortController();
 const longResult = await worker.analyzeLongAudio(longSamples, sampleRate, {
   chunkDurationSeconds: 20,
   overlapDurationSeconds: 0.5,
+  retainChunks: false, // 只保留合并结果，仍会逐块调用 onChunk
   pitch: { method: 'filtered_ac' },
   formants: { track: true },
   melSpectrogram: true,
@@ -159,6 +160,8 @@ for await (const chunk of worker.streamLongAudio(longSamples, sampleRate, {
 
 await worker.terminate();
 ```
+
+`analyzeLongAudio` 默认同时返回分块和合并结果。设置 `retainChunks: false` 后，SDK 会逐块写入最终矩阵，返回空的 `chunks` 数组，保留 `totalChunks` 和进度回调。为便于回收分块矩阵，请避免在 `onChunk` 中长期保存分块引用。设置 `mergeResults: false` 时始终返回分块。
 
 分块时，所有帧都按整段录音的 Praat 对称时间网格定位。如果分析窗或重采样滤波器需要更多样本，SDK 会自动增加 `overlapDurationSeconds` 指定的边距。合并语音报告时，SDK 根据去掉重叠区后的脉冲间隔统计断音。频谱重心按各块有效区间的频谱权重合并，和整段只做一次 FFT 的结果可能略有差异。
 
@@ -222,6 +225,8 @@ ngan
 - **TD-PSOLA**：基于 `PointProcess` 与分段线性 `DurationTier` 积分进行时间规整，清浊音分段分别采用两周期对称 Hanning 窗基频同步叠加与 5 ms 恒定帧移 COLA 叠加合成。
 
 ## 真实浏览器性能与 Praat 对比
+
+CI 使用 [Praat 6.1.38 的固定参考数据](npm/test/fixtures/) 检查 AC/CC 音高、清浊音、谐噪比、声强、第一共振峰及带宽、语谱图和频谱重心。构建 SDK 后可运行 `npm --prefix npm run test:praat` 单独检查。[回归测试](npm/test/praat.test.mjs) 按物理量设置误差上限。仅在有意更新基准时，使用 Python 3.12、NumPy 2.3.5 和 praat-parselmouth 0.4.7 运行 `python3 npm/scripts/generate-praat-reference.py` 并检查差异。
 
 以下为在 **Headless Microsoft Edge 159（V8 WasmGC + 128-bit Wasm SIMD）** 中实测 `@wrinh/ngan` v0.4.0（`ngan.wasm` 体积 `219.16 KiB` / `224,422 B`，启用 `moonbitlang/core/simd` `f64x2` 向量化、线性内存 WASM 暂存与 Worker Pool）并与同机原生 **Praat 7.0**（C++）在完全相同的 16 kHz 单声道 WAV 测试集上的对比结果（`speech_5s.wav` 为 5.0 秒含两段 0.3 秒清音/静音断音的多段元音；`long_30s.wav` 为 30.0 秒音频）：
 

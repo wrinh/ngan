@@ -201,10 +201,20 @@ fn pitch_filtered_ac_key(
 }
 
 ///|
+/// A bounded, per-session workspace. Only input-independent data and scratch
+/// live here. No returned tier may alias these mutable arrays.
+priv struct FrameBuffers {
+  mut intensity_window : FixedArray[Double]?
+  mut pitch : PitchBuffers?
+  mut formants : FormantBuffers?
+}
+
+///|
 /// Reusable acoustic analysis context bound to a fixed sample buffer and
 /// sampling rate. Automatically caches and reuses intermediate signals and
 /// tiers across multiple analyses.
 struct AnalysisContext {
+  buffers : FrameBuffers?
   span : @types.AnalysisSpan?
   samples : FixedArray[Double]
   sample_rate : Double
@@ -233,12 +243,22 @@ pub fn AnalysisContext::sample_rate(self : AnalysisContext) -> Double {
 
 ///|
 /// Create a new `AnalysisContext` bound to `samples` at `sample_rate` Hz.
+/// For repeated sliding windows, `reuse_buffers` keeps plans and scratch
+/// across `clear_cache()`. Clear the cache after each change to the samples.
+/// Access one context sequentially, including its mutable FFT plan.
 pub fn AnalysisContext::new(
   samples : FixedArray[Double],
   sample_rate~ : Double,
   span? : @types.AnalysisSpan,
+  reuse_buffers~ : Bool = false,
 ) -> AnalysisContext {
+  let buffers = if reuse_buffers {
+    Some(FrameBuffers::{ intensity_window: None, pitch: None, formants: None, })
+  } else {
+    None
+  }
   {
+    buffers,
     samples,
     sample_rate,
     span,
@@ -449,8 +469,9 @@ pub fn AnalysisContext::intensity(
     }
   }
   self.misses += 1
-  let res = intensity(
+  let res = intensity_core(
     self.samples,
+    buffers?=self.buffers,
     span?=self.span,
     sample_rate=self.sample_rate,
     min_pitch~,
@@ -489,6 +510,7 @@ pub fn AnalysisContext::pitch_ac(
   let gs = self.get_global_stats()
   let res = pitch_ac_core(
     self.samples,
+    buffers?=self.buffers,
     span?=self.span,
     sample_rate=self.sample_rate,
     time_step~,
@@ -702,6 +724,7 @@ pub fn AnalysisContext::harmonicity_cc(
   let gs = self.get_global_stats()
   let pt = pitch_cc_core(
     self.samples,
+    very_accurate=true,
     span?=self.span,
     sample_rate=self.sample_rate,
     time_step~,
@@ -831,8 +854,9 @@ pub fn AnalysisContext::formants(
     pre_emphasis_from~,
     apply_pre_emphasis=true,
   )
-  let res = formants_from_preprocessed(
+  let res = formants_core(
     data,
+    buffers?=self.buffers,
     span?=self.resampled_span(fs),
     fs~,
     time_step~,

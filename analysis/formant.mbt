@@ -19,6 +19,28 @@ pub fn formants_from_preprocessed(
   window_length~ : Double = 0.025,
   span? : @types.AnalysisSpan,
 ) -> @types.FormantTier {
+  formants_core(data, fs~, time_step~, max_num_formants~, window_length~, span?)
+}
+
+///|
+priv struct FormantBuffers {
+  win : FixedArray[Double]
+  wframe : FixedArray[Double]
+  burg : @dsp.BurgPlan
+  a : FixedArray[Double]
+  coeffs : FixedArray[Double]
+}
+
+///|
+fn formants_core(
+  data : FixedArray[Double],
+  fs~ : Double,
+  time_step~ : Double,
+  max_num_formants~ : Int32,
+  window_length~ : Double,
+  span? : @types.AnalysisSpan,
+  buffers? : FrameBuffers,
+) -> @types.FormantTier {
   let empty : Array[@types.FormantFrame] = []
   let n = data.length()
   if n == 0 || fs <= 0.0 || max_num_formants < 1 || window_length <= 0.0 {
@@ -33,14 +55,31 @@ pub fn formants_from_preprocessed(
   if halfnsamp < 2 || nwin < order + 1 {
     return { t1: 0.0, dt: 0.0, frames: empty, }
   }
-  let win = @dsp.gaussian_window(nwin)
   let dur = resampled_slice_duration(n, fs, span)
   guard short_term_analysis(dur, nwin.to_double() / fs, dt, span?) is Some(sa) else {
     return { t1: 0.0, dt: 0.0, frames: empty, }
   }
   let { count: nframes, t1, .. } = sa
   let nyquist = 0.5 * fs
-  let wframe : FixedArray[Double] = FixedArray::make(nwin, 0.0)
+  let scratch = if buffers is Some(b) &&
+    b.formants is Some(f) &&
+    f.win.length() == nwin &&
+    f.a.length() == order + 1 {
+    f
+  } else {
+    let f : FormantBuffers = {
+      win: @dsp.gaussian_window(nwin),
+      wframe: FixedArray::make(nwin, 0.0),
+      burg: @dsp.BurgPlan::new(nwin, order~),
+      a: FixedArray::make(order + 1, 0.0),
+      coeffs: FixedArray::make(order + 1, 0.0),
+    }
+    if buffers is Some(b) {
+      b.formants = Some(f)
+    }
+    f
+  }
+  let { win, wframe, burg, a, coeffs, } = scratch
   let frames : Array[@types.FormantFrame] = []
   for fi in 0..<nframes {
     let t = t1 + fi.to_double() * dt
@@ -72,9 +111,11 @@ pub fn formants_from_preprocessed(
           energy += wframe[j] * wframe[j]
         }
         if energy > 1.0e-300 {
-          let a = @dsp.burg_lpc(wframe, order~)
+          if actual < nwin {
+            wframe.fill(0.0, start=actual)
+          }
+          burg.solve(wframe, a)
           // A(z) z^P = z^P + a[1] z^(P-1) + ... + a[P], ascending powers.
-          let coeffs : FixedArray[Double] = FixedArray::make(order + 1, 0.0)
           for k in 0..<=order {
             coeffs[k] = a[order - k]
           }

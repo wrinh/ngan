@@ -27,6 +27,10 @@ pub fn sinc_resample_slice(FixedArray[Double], fs_in~ : Double, fs_out~ : Double
 // Errors
 
 // Types and methods
+type BurgPlan
+pub fn BurgPlan::new(Int32, order~ : Int32) -> Self
+pub fn BurgPlan::solve(Self, FixedArray[Double], FixedArray[Double]) -> Unit
+
 pub struct CrossCorrPlan {
   n : Int32
   plan : FftPlan
