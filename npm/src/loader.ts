@@ -8,6 +8,18 @@ type CompileWithBuiltins = (
   options?: { builtins?: string[] },
 ) => Promise<WebAssembly.Module>;
 
+// Each Wasm instance owns its ring, staging memory and analysis cache. Keep
+// the compiled module reusable even when a caller wraps the exported methods.
+const instanceFactories = new WeakMap<
+  NganWasmExports['ring_reset'],
+  () => NganWasmExports
+>();
+
+/** @internal */
+export function createSessionExports(exports: NganWasmExports): NganWasmExports | undefined {
+  return instanceFactories.get(exports.ring_reset)?.();
+}
+
 function isBufferSource(v: unknown): v is BufferSource {
   return v instanceof ArrayBuffer || ArrayBuffer.isView(v);
 }
@@ -144,9 +156,14 @@ export async function loadNganWasm(
     }
   }
 
-  const instance = await WebAssembly.instantiate(
-    mod,
-    { _: stringGlobals } as unknown as WebAssembly.Imports,
-  );
-  return instance.exports as NganWasmExports;
+  const imports = { _: stringGlobals } as unknown as WebAssembly.Imports;
+  function register(instance: WebAssembly.Instance): NganWasmExports {
+    const exports = instance.exports as NganWasmExports;
+    if (typeof exports.ring_reset === 'function') {
+      instanceFactories.set(exports.ring_reset, () =>
+        register(new WebAssembly.Instance(mod, imports)));
+    }
+    return exports;
+  }
+  return register(await WebAssembly.instantiate(mod, imports));
 }

@@ -1,4 +1,4 @@
-// Generated using `moon info`, DON'T EDIT IT
+// Generated file, DON'T EDIT IT
 package "wrinh/ngan/web"
 
 // Values
@@ -57,6 +57,8 @@ pub fn analyze_voice_report_flat_json(Double, Double, Double, Double, Double, In
 pub fn analyze_voice_report_json(Double, Double, Double, Double, Double) -> String
 
 pub fn analyze_voice_report_v2_json(Double, Double, Double, Double, Double, Int32) -> String
+
+pub fn begin_chunk(Double, Double, Double) -> Unit
 
 pub fn clear_analysis_cache() -> Unit
 

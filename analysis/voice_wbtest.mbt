@@ -70,9 +70,10 @@ test "harmonicity tracks calibrated 10 dB and 20 dB SNR signals" {
   guard harmonicity_cc(x10, sample_rate=fs).mean() is Some(cc10) else {
     fail("cc10 missing")
   }
-  guard harmonicity_cc(x20, sample_rate=fs).mean() is Some(cc20) else {
-    fail("cc20 missing")
-  }
+  let direct = harmonicity_cc(x20, sample_rate=fs)
+  let cached = AnalysisContext::new(x20, sample_rate=fs).harmonicity_cc()
+  assert_eq(cached.values, direct.values)
+  guard direct.mean() is Some(cc20) else { fail("cc20 missing") }
   assert_true(approx(ac10, 10.0, 2.5))
   assert_true(approx(ac20, 20.0, 3.0))
   assert_true(ac20 > ac10 + 5.0)

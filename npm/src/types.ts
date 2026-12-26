@@ -95,6 +95,7 @@ export interface HarmonicityOptions {
   timeStep?: number;
   minPitch?: number;
   silenceThreshold?: number;
+  /** Defaults to 4.5 for AC and 1 for CC. */
   periodsPerWindow?: number;
   method?: 'ac' | 'cc';
 }
@@ -118,7 +119,7 @@ export interface SpectrogramOptions {
   maximumFrequency?: number;
   timeStep?: number;
   frequencyStep?: number;
-  /** Optional time-axis cap; averages linear power across stride columns when exceeded. */
+  /** Maximum columns for the entire recording. Adjacent frames are averaged in linear power. */
   maxTimeColumns?: number;
 }
 
@@ -194,6 +195,7 @@ export interface CppsOptions {
   peakSearchPitchFloor?: number;
   peakSearchPitchCeiling?: number;
   includeCepstrogram?: boolean;
+  /** Maximum cepstrogram columns for the entire recording. */
   maxTimeColumns?: number;
 }
 
@@ -216,6 +218,7 @@ export interface FilterBankSpectrogramOptions {
   positionOfFirstFilter?: number;
   distanceBetweenFilters?: number;
   maximumFrequency?: number;
+  /** Maximum columns for the entire recording. Averaging takes place before conversion to dB. */
   maxTimeColumns?: number;
 }
 
@@ -279,6 +282,8 @@ export interface Ltas {
 export interface SpectralAnalysis {
   ltas: Ltas;
   centerOfGravityHz: number | null;
+  /** Integrated |FFT|^power over the selected band, for combining spectra. */
+  centerOfGravityWeight?: number;
 }
 
 /** Options for `analyzeSpectral`. */
@@ -509,6 +514,8 @@ export interface LongAudioProgress {
 export interface AudioChunkDescriptor {
   chunkIndex: number;
   totalChunks: number;
+  /** Total length of the original recording, used for symmetric frame fitting. */
+  totalSamples?: number;
   coreStartSample: number;
   coreEndSample: number;
   sliceStartSample: number;
@@ -536,6 +543,13 @@ export interface AudioChunkAnalysisResult {
   mfcc?: MfccResult;
   cpps?: CppsAnalysis;
   voiceReport?: VoiceReport;
+  /** Inter-pulse gap threshold in seconds used by this voice report. */
+  voiceBreakPeriod?: number;
+  /** Preserve these partial sums when passing capped chunks to `mergeChunkAnalyses`. */
+  columnEdges?: Partial<Record<
+    'spectrogram' | 'melSpectrogram' | 'barkSpectrogram' | 'cepstrogram',
+    { leading: number; prefix: Float64Array; lastCount: number; totalColumns?: number }
+  >>;
   spectral?: SpectralAnalysis;
 }
 
@@ -543,12 +557,18 @@ export interface AudioChunkAnalysisResult {
 export interface LongAudioAnalysisOptions {
   /** Core duration per chunk in seconds (default `30.0`). */
   chunkDurationSeconds?: number;
-  /** Overlap padding added on each side of a chunk in seconds (default `0.5`). */
+  /** Requested padding per side in seconds (default `0.5`). Extended to cover analysis windows when needed. */
   overlapDurationSeconds?: number;
   /** Yield to the event loop between chunks when running on main thread (default `true`). */
   yieldBetweenChunks?: boolean;
   /** Stitch per-chunk results into continuous full-duration tiers (default `true`). */
   mergeResults?: boolean;
+  /**
+   * Keep individual chunks alongside merged tiers (default true).
+   * Set false to write matrices directly into the result and return an empty
+   * chunks array. Ignored when mergeResults is false. Callbacks still run.
+   */
+  retainChunks?: boolean;
   /** Allow transferring typed array buffers to a Web Worker when possible (default `false`). */
   transfer?: boolean;
   /** Optional abort signal to cancel long-audio analysis mid-stream. */
@@ -573,6 +593,7 @@ export interface LongAudioAnalysisResult {
   sampleRate: number;
   duration: number;
   totalChunks: number;
+  /** Empty when merging with retainChunks disabled. */
   chunks: AudioChunkAnalysisResult[];
   intensity?: IntensityTier;
   pitch?: PitchTier;
@@ -621,6 +642,7 @@ export interface NganWasmExports extends WebAssembly.Exports {
   memory: WebAssembly.Memory;
   analyze_csv(samplesCsv: string, fs: number): string;
   alloc_samples(len: number): number;
+  begin_chunk(fs: number, offset: number, duration: number): void;
   set_sample(index: number, value: number): void;
   get_sample(index: number): number;
   samples_len(): number;

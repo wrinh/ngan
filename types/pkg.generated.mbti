@@ -1,4 +1,4 @@
-// Generated using `moon info`, DON'T EDIT IT
+// Generated file, DON'T EDIT IT
 package "wrinh/ngan/types"
 
 import {
@@ -34,6 +34,11 @@ pub(all) struct AcousticAnalysisResult {
   intensity_values : FixedArray[Double]
   pitch_frames : Array[PitchFrame]
   formant_frames : Array[FormantFrame]
+}
+
+pub(all) struct AnalysisSpan {
+  offset : Double
+  duration : Double
 }
 
 pub(all) struct DurationPoint {

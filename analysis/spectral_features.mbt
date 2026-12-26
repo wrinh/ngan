@@ -8,16 +8,16 @@
 //   formant-corrected `H1*-H2*`, `H1-A1..A3`, and spectral slope).
 
 ///|
-fn center_of_gravity_from_power_spectrum(
+fn centroid_from_power_spectrum(
   mag2 : FixedArray[Double],
   nfft~ : Int32,
   sample_rate~ : Double,
   power~ : Double,
   fmin~ : Double,
   fmax~ : Double,
-) -> Double? {
+) -> (Double?, Double) {
   if nfft < 2 || sample_rate <= 0.0 || power <= 0.0 {
-    return None
+    return (None, 0.0)
   }
   let half = nfft / 2
   let nyquist = 0.5 * sample_rate
@@ -47,9 +47,11 @@ fn center_of_gravity_from_power_spectrum(
     sum_w += w
   }
   if sum_w > 0.0 {
-    Some(sum_fw / sum_w)
+    // Integrate over frequency so chunks with different FFT lengths
+    // contribute on the same scale. For power=2 this is proportional to energy.
+    (Some(sum_fw / sum_w), sum_w * df)
   } else {
-    None
+    (None, 0.0)
   }
 }
 
@@ -73,14 +75,7 @@ pub fn center_of_gravity(
     return None
   }
   let (nfft, mag2) = compute_full_power_spectrum(samples)
-  center_of_gravity_from_power_spectrum(
-    mag2,
-    nfft~,
-    sample_rate~,
-    power~,
-    fmin~,
-    fmax~,
-  )
+  centroid_from_power_spectrum(mag2, nfft~, sample_rate~, power~, fmin~, fmax~).0
 }
 
 ///|

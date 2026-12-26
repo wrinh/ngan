@@ -216,6 +216,47 @@ test "gaussian window shape" {
 }
 
 ///|
+test "a short resampled tail retains the full signal phase and last sample" {
+  let n = 4003
+  let start = 3497
+  let x : FixedArray[Double] = FixedArray::make(n, 0.0)
+  let tail : FixedArray[Double] = FixedArray::make(n - start, 0.0)
+  for i in 0..<n {
+    x[i] = prand(i)
+    if i >= start {
+      tail[i - start] = x[i]
+    }
+  }
+  // Exercise both the rational polyphase and interpolated table paths.
+  for rates in [(16000.0, 11000.0), (11025.0, 10000.0)] {
+    let (fs_in, fs_out) = rates
+    let full = sinc_resample(x, ratio=fs_out / fs_in)
+    let offset = start.to_double() / fs_in
+    let slice = sinc_resample_slice(
+      tail,
+      fs_in~,
+      fs_out~,
+      offset~,
+      duration=n.to_double() / fs_in,
+    )
+    let first = @math.round_int(offset * fs_out)
+    assert_eq(first + slice.length(), full.length())
+    // Skip the left kernel margin where the tail lacks input context.
+    for j in 64..<slice.length() {
+      assert_true(approx(slice[j], full[first + j], 1.0e-12))
+    }
+  }
+  let tiny = sinc_resample_slice(
+    FixedArray::make(1, 1.0),
+    fs_in=16000.0,
+    fs_out=4000.0,
+    offset=0.25,
+    duration=1.0,
+  )
+  assert_eq(tiny.length(), 0)
+}
+
+///|
 test "sinc resample preserves passband and rejects alias band" {
   // 500 Hz sine, 16 kHz -> 8 kHz.
   let n = 4000

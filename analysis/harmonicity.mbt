@@ -72,7 +72,7 @@ pub fn harmonicity_ac(
 
 ///|
 /// Harmonics-to-Noise Ratio (HNR) analysis with the parameters of
-/// Praat's `To Harmonicity (cc)...` (forward cross-correlation method).
+/// Praat's `To Harmonicity (cc)...` (FCC_ACCURATE with SINC700 interpolation).
 ///
 /// `periods_per_window` defaults to `1.0`, giving finer time resolution
 /// than `harmonicity_ac`. Returns HNR in dB (`10 * log10(r / (1 - r))`),
@@ -95,6 +95,7 @@ pub fn harmonicity_cc(
   }
   let pt = pitch_cc_core(
     samples,
+    very_accurate=true,
     sample_rate~,
     time_step~,
     pitch_floor=min_pitch,

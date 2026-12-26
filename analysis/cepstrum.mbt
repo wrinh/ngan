@@ -29,6 +29,7 @@ pub fn power_cepstrogram_from_preprocessed(
   fs~ : Double,
   pitch_floor~ : Double = 60.0,
   time_step~ : Double = 0.002,
+  span? : @types.AnalysisSpan,
 ) -> @types.PowerCepstrogram {
   let n = data.length()
   if n < 4 || fs <= 0.0 || pitch_floor <= 0.0 || time_step <= 0.0 {
@@ -40,11 +41,12 @@ pub fn power_cepstrogram_from_preprocessed(
   if halfnsamp < 2 || nwin < 4 {
     return empty_power_cepstrogram()
   }
-  let dur = n.to_double() / fs
-  guard short_term_analysis(dur, nwin.to_double() / fs, time_step) is Some(sa) else {
+  let dur = resampled_slice_duration(n, fs, span)
+  guard short_term_analysis(dur, nwin.to_double() / fs, time_step, span?)
+    is Some(sa) else {
     return empty_power_cepstrogram()
   }
-  let (nframes, t1) = sa
+  let { count: nframes, t1, .. } = sa
   let win = @dsp.gaussian_window(nwin)
   let mut windowssq = 0.0
   for i in 0..<nwin {
@@ -67,8 +69,7 @@ pub fn power_cepstrogram_from_preprocessed(
   let power : FixedArray[Double] = FixedArray::make(nq * nframes, 0.0)
   let psd_scale = 1.0 / (windowssq * fs * nfft.to_double())
   for iframe in 0..<nframes {
-    let t = t1 + iframe.to_double() * time_step
-    let lo = low_index(t, fs)
+    let lo = sa.low_index(iframe, fs)
     let start = lo + 1 - halfnsamp
     let mut mean = 0.0
     if start >= 0 && start + nwin <= n {

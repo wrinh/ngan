@@ -1,4 +1,4 @@
-// Generated using `moon info`, DON'T EDIT IT
+// Generated file, DON'T EDIT IT
 package "wrinh/ngan/dsp"
 
 // Values
@@ -22,9 +22,15 @@ pub fn sinc_resample(FixedArray[Double], ratio~ : Double, beta? : Double, zero_c
 
 pub fn sinc_resample_rate(FixedArray[Double], fs_in~ : Int32, fs_out~ : Int32, beta? : Double, zero_crossings? : Int32, rolloff? : Double, reflect? : Bool) -> FixedArray[Double]
 
+pub fn sinc_resample_slice(FixedArray[Double], fs_in~ : Double, fs_out~ : Double, offset~ : Double, duration~ : Double) -> FixedArray[Double]
+
 // Errors
 
 // Types and methods
+type BurgPlan
+pub fn BurgPlan::new(Int32, order~ : Int32) -> Self
+pub fn BurgPlan::solve(Self, FixedArray[Double], FixedArray[Double]) -> Unit
+
 pub struct CrossCorrPlan {
   n : Int32
   plan : FftPlan

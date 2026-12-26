@@ -688,6 +688,52 @@ fn compute_global_stats(samples : FixedArray[Double]) -> (Double, Double) {
 }
 
 ///|
+priv struct PitchBuffers {
+  gaussian : Bool
+  win : FixedArray[Double]
+  rplan : @dsp.RealFftPlan
+  inv_wac : FixedArray[Double]
+  frame : FixedArray[Double]
+  ra : FixedArray[Double]
+  rx : FixedArray[Double]
+}
+
+///|
+fn PitchBuffers::new(nwin : Int32, use_gaussian : Bool) -> PitchBuffers {
+  let brent_ixmax = nwin / 2
+  let win = if use_gaussian {
+    @dsp.gaussian_window(nwin)
+  } else {
+    @dsp.hanning_window(nwin)
+  }
+  // Real-FFT plan and the window's normalized autocorrelation (constant).
+  let nfft_raw = if use_gaussian {
+    @dsp.next_pow2(nwin + brent_ixmax + 2)
+  } else {
+    @dsp.next_pow2(nwin * 3 / 2)
+  }
+  let nfft = if nfft_raw < 4 { 4 } else { nfft_raw }
+  let rplan = @dsp.RealFftPlan::new(nfft)
+  let wac : FixedArray[Double] = FixedArray::make(brent_ixmax + 2, 0.0)
+  rplan.autocorrelation(win, nwin, wac, max_lag=brent_ixmax + 1)
+  let inv_wac : FixedArray[Double] = FixedArray::make(brent_ixmax + 2, 0.0)
+  inv_wac[0] = 1.0
+  let wac0 = wac[0]
+  if wac0 > 0.0 {
+    for i in 1..<=(brent_ixmax + 1) {
+      let wn = wac[i] / wac0
+      if wn > 1.0e-10 {
+        inv_wac[i] = 1.0 / wn
+      }
+    }
+  }
+  let frame : FixedArray[Double] = FixedArray::make(nwin, 0.0)
+  let ra : FixedArray[Double] = FixedArray::make(brent_ixmax + 2, 0.0)
+  let rx : FixedArray[Double] = FixedArray::make(brent_ixmax + 2, 0.0)
+  { gaussian: use_gaussian, win, rplan, inv_wac, frame, ra, rx, }
+}
+
+///|
 fn pitch_ac_core(
   samples : FixedArray[Double],
   sample_rate~ : Double,
@@ -704,6 +750,8 @@ fn pitch_ac_core(
   use_gaussian~ : Bool,
   auto_raise_candidates~ : Bool,
   global_stats? : (Double, Double),
+  buffers? : FrameBuffers,
+  span? : @types.AnalysisSpan,
 ) -> @types.PitchTier {
   let empty : Array[@types.PitchFrame] = []
   let nx = samples.length()
@@ -731,11 +779,6 @@ fn pitch_ac_core(
     return { t1: 0.0, dt: 0.0, frames: empty, }
   }
   let nwin = halfnsamp * 2
-  let win = if use_gaussian {
-    @dsp.gaussian_window(nwin)
-  } else {
-    @dsp.hanning_window(nwin)
-  }
   let halfwin = nwin / 2
   // Lags: Praat's minimumLag / maximumLag / brent_ixmax.
   let mut minimum_lag = @math.floor_int(sample_rate / pitch_ceiling)
@@ -754,10 +797,11 @@ fn pitch_ac_core(
   let nsamp_period = @math.floor_int(sample_rate / pitch_floor)
   let halfnsamp_period = nsamp_period / 2 + 1
   let dur = nx.to_double() / sample_rate
-  guard short_term_analysis(dur, nwin.to_double() / sample_rate, dt) is Some(sa) else {
+  guard short_term_analysis(dur, nwin.to_double() / sample_rate, dt, span?)
+    is Some(sa) else {
     return { t1: 0.0, dt: 0.0, frames: empty, }
   }
-  let (nframes, t1) = sa
+  let { count: nframes, t1, .. } = sa
   let mut maxn = if max_candidates > 2 { max_candidates } else { 2 }
   if auto_raise_candidates {
     let auto_raise = @math.floor_int(pitch_ceiling / pitch_floor)
@@ -782,30 +826,19 @@ fn pitch_ac_core(
     }
     return { t1, dt, frames, }
   }
-  // Real-FFT plan and the window's normalized autocorrelation (constant).
-  let nfft_raw = if use_gaussian {
-    @dsp.next_pow2(nwin + brent_ixmax + 2)
+  let scratch = if buffers is Some(b) &&
+    b.pitch is Some(p) &&
+    p.win.length() == nwin &&
+    p.gaussian == use_gaussian {
+    p
   } else {
-    @dsp.next_pow2(nwin * 3 / 2)
-  }
-  let nfft = if nfft_raw < 4 { 4 } else { nfft_raw }
-  let rplan = @dsp.RealFftPlan::new(nfft)
-  let wac : FixedArray[Double] = FixedArray::make(brent_ixmax + 2, 0.0)
-  rplan.autocorrelation(win, nwin, wac, max_lag=brent_ixmax + 1)
-  let inv_wac : FixedArray[Double] = FixedArray::make(brent_ixmax + 2, 0.0)
-  inv_wac[0] = 1.0
-  let wac0 = wac[0]
-  if wac0 > 0.0 {
-    for i in 1..<=(brent_ixmax + 1) {
-      let wn = wac[i] / wac0
-      if wn > 1.0e-10 {
-        inv_wac[i] = 1.0 / wn
-      }
+    let p = PitchBuffers::new(nwin, use_gaussian)
+    if buffers is Some(b) {
+      b.pitch = Some(p)
     }
+    p
   }
-  let frame : FixedArray[Double] = FixedArray::make(nwin, 0.0)
-  let ra : FixedArray[Double] = FixedArray::make(brent_ixmax + 2, 0.0)
-  let rx : FixedArray[Double] = FixedArray::make(brent_ixmax + 2, 0.0)
+  let { win, rplan, inv_wac, frame, ra, rx, .. } = scratch
   let all_cands : Array[Array[PitchCand]] = []
   let all_unvoiced : FixedArray[Double] = FixedArray::make(nframes, 0.0)
   let keep_limit = if octave_jump_cost == 0.0 && voiced_unvoiced_cost == 0.0 {
@@ -819,8 +852,7 @@ fn pitch_ac_core(
     brent_ixmax
   }
   for fi in 0..<nframes {
-    let t = t1 + fi.to_double() * dt
-    let lo = low_index(t, sample_rate)
+    let lo = sa.low_index(fi, sample_rate)
     // Local mean over one longest period on both sides.
     let mut m_start = lo + 1 - nsamp_period
     let mut m_end = lo + nsamp_period
@@ -1053,6 +1085,7 @@ pub fn pitch_filtered_ac(
   octave_cost~ : Double = 0.055,
   octave_jump_cost~ : Double = 0.35,
   voiced_unvoiced_cost~ : Double = 0.14,
+  span? : @types.AnalysisSpan,
 ) -> @types.PitchTier {
   if samples.length() == 0 ||
     sample_rate <= 0.0 ||
@@ -1075,8 +1108,10 @@ pub fn pitch_filtered_ac(
     octave_cost~,
     octave_jump_cost~,
     voiced_unvoiced_cost~,
-    periods_per_window=if very_accurate { 6.0 } else { 3.0 },
+    // pitch_ac_core doubles the physical span for Gaussian windows.
+    periods_per_window=3.0,
     use_gaussian=very_accurate,
+    span?,
     auto_raise_candidates=true,
   )
 }

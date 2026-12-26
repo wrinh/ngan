@@ -177,11 +177,10 @@ fn pitch_filtered_ac_key(
   octave_jump_cost : Double,
   voiced_unvoiced_cost : Double,
 ) -> PitchKey {
-  let periods = if very_accurate { 6.0 } else { 3.0 }
   let eff_dt = if time_step > 0.0 {
     time_step
   } else if pitch_floor > 0.0 {
-    periods / pitch_floor / 4.0
+    3.0 / pitch_floor / 4.0
   } else {
     0.0
   }
@@ -202,10 +201,21 @@ fn pitch_filtered_ac_key(
 }
 
 ///|
+/// A bounded, per-session workspace. Only input-independent data and scratch
+/// live here. No returned tier may alias these mutable arrays.
+priv struct FrameBuffers {
+  mut intensity_window : FixedArray[Double]?
+  mut pitch : PitchBuffers?
+  mut formants : FormantBuffers?
+}
+
+///|
 /// Reusable acoustic analysis context bound to a fixed sample buffer and
 /// sampling rate. Automatically caches and reuses intermediate signals and
 /// tiers across multiple analyses.
 struct AnalysisContext {
+  buffers : FrameBuffers?
+  span : @types.AnalysisSpan?
   samples : FixedArray[Double]
   sample_rate : Double
   mut hits : Int32
@@ -233,13 +243,25 @@ pub fn AnalysisContext::sample_rate(self : AnalysisContext) -> Double {
 
 ///|
 /// Create a new `AnalysisContext` bound to `samples` at `sample_rate` Hz.
+/// For repeated sliding windows, `reuse_buffers` keeps plans and scratch
+/// across `clear_cache()`. Clear the cache after each change to the samples.
+/// Access one context sequentially, including its mutable FFT plan.
 pub fn AnalysisContext::new(
   samples : FixedArray[Double],
   sample_rate~ : Double,
+  span? : @types.AnalysisSpan,
+  reuse_buffers~ : Bool = false,
 ) -> AnalysisContext {
+  let buffers = if reuse_buffers {
+    Some(FrameBuffers::{ intensity_window: None, pitch: None, formants: None, })
+  } else {
+    None
+  }
   {
+    buffers,
     samples,
     sample_rate,
+    span,
     hits: 0,
     misses: 0,
     global_stats: None,
@@ -327,6 +349,31 @@ fn AnalysisContext::get_full_power_spectrum(
 }
 
 ///|
+fn AnalysisContext::resampled_span(
+  self : AnalysisContext,
+  fs : Double,
+) -> @types.AnalysisSpan? {
+  guard self.span is Some(s) else { return None }
+  // sinc_resample rounds its output length to the nearest whole sample.
+  let total = @math.floor(s.duration * self.sample_rate + 0.5)
+  let duration = @math.floor(total * (fs / self.sample_rate) + 0.5) / fs
+  Some({ ..s, duration, })
+}
+
+///|
+/// Measure the right edge relative to the original slice offset. The first
+/// resampled sample can be up to half a sample away from that offset.
+fn resampled_slice_duration(
+  n : Int32,
+  fs : Double,
+  span : @types.AnalysisSpan?,
+) -> Double {
+  guard span is Some(s) else { return n.to_double() / fs }
+  let first = @math.floor(s.offset * fs + 0.5)
+  (first + n.to_double()) / fs - s.offset
+}
+
+///|
 fn AnalysisContext::get_resampled(
   self : AnalysisContext,
   target_fs : Double,
@@ -342,6 +389,17 @@ fn AnalysisContext::get_resampled(
     1.0e-9 * self.sample_rate
   let (data, fs) = if same_rate {
     (self.samples, self.sample_rate)
+  } else if self.span is Some(s) {
+    (
+      @dsp.sinc_resample_slice(
+        self.samples,
+        fs_in=self.sample_rate,
+        fs_out=target_fs,
+        offset=s.offset,
+        duration=s.duration,
+      ),
+      target_fs,
+    )
   } else {
     (
       @dsp.sinc_resample(self.samples, ratio=target_fs / self.sample_rate),
@@ -411,8 +469,10 @@ pub fn AnalysisContext::intensity(
     }
   }
   self.misses += 1
-  let res = intensity(
+  let res = intensity_core(
     self.samples,
+    buffers?=self.buffers,
+    span?=self.span,
     sample_rate=self.sample_rate,
     min_pitch~,
     time_step~,
@@ -450,6 +510,8 @@ pub fn AnalysisContext::pitch_ac(
   let gs = self.get_global_stats()
   let res = pitch_ac_core(
     self.samples,
+    buffers?=self.buffers,
+    span?=self.span,
     sample_rate=self.sample_rate,
     time_step~,
     pitch_floor~,
@@ -497,6 +559,7 @@ pub fn AnalysisContext::pitch_cc(
   let gs = self.get_global_stats()
   let res = pitch_cc_core(
     self.samples,
+    span?=self.span,
     sample_rate=self.sample_rate,
     time_step~,
     pitch_floor~,
@@ -544,6 +607,7 @@ pub fn AnalysisContext::pitch_filtered_ac(
   self.misses += 1
   let res = pitch_filtered_ac(
     self.samples,
+    span?=self.span,
     sample_rate=self.sample_rate,
     time_step~,
     pitch_floor~,
@@ -600,6 +664,7 @@ pub fn AnalysisContext::harmonicity_ac(
   let gs = self.get_global_stats()
   let pt = pitch_ac_core(
     self.samples,
+    span?=self.span,
     sample_rate=self.sample_rate,
     time_step~,
     pitch_floor=min_pitch,
@@ -659,6 +724,8 @@ pub fn AnalysisContext::harmonicity_cc(
   let gs = self.get_global_stats()
   let pt = pitch_cc_core(
     self.samples,
+    very_accurate=true,
+    span?=self.span,
     sample_rate=self.sample_rate,
     time_step~,
     pitch_floor=min_pitch,
@@ -787,8 +854,10 @@ pub fn AnalysisContext::formants(
     pre_emphasis_from~,
     apply_pre_emphasis=true,
   )
-  let res = formants_from_preprocessed(
+  let res = formants_core(
     data,
+    buffers?=self.buffers,
+    span?=self.resampled_span(fs),
     fs~,
     time_step~,
     max_num_formants~,
@@ -839,6 +908,7 @@ pub fn AnalysisContext::power_cepstrogram(
   )
   let res = power_cepstrogram_from_preprocessed(
     data,
+    span?=self.resampled_span(fs),
     fs~,
     pitch_floor~,
     time_step~,
@@ -871,6 +941,7 @@ pub fn AnalysisContext::spectrogram(
   self.misses += 1
   let res = spectrogram(
     self.samples,
+    span?=self.span,
     sample_rate=self.sample_rate,
     window_length~,
     maximum_frequency~,
@@ -908,6 +979,7 @@ pub fn AnalysisContext::mel_spectrogram(
   self.misses += 1
   let res = mel_spectrogram(
     self.samples,
+    span?=self.span,
     sample_rate=self.sample_rate,
     window_length~,
     time_step~,
@@ -945,6 +1017,7 @@ pub fn AnalysisContext::bark_spectrogram(
   self.misses += 1
   let res = bark_spectrogram(
     self.samples,
+    span?=self.span,
     sample_rate=self.sample_rate,
     window_length~,
     time_step~,
@@ -1030,6 +1103,7 @@ pub fn AnalysisContext::mel_and_bark_spectrogram(
       self.misses += 1
       let (m, b) = mel_and_bark_spectrogram(
         self.samples,
+        span?=self.span,
         sample_rate=self.sample_rate,
         window_length~,
         time_step~,
@@ -1099,11 +1173,22 @@ pub fn AnalysisContext::center_of_gravity(
   fmin~ : Double = 0.0,
   fmax~ : Double = 0.0,
 ) -> Double? {
+  self.centroid_with_weight(power~, fmin~, fmax~).0
+}
+
+///|
+/// Return the spectral centroid and its integrated weight for chunk merging.
+pub fn AnalysisContext::centroid_with_weight(
+  self : AnalysisContext,
+  power~ : Double = 2.0,
+  fmin~ : Double = 0.0,
+  fmax~ : Double = 0.0,
+) -> (Double?, Double) {
   if self.samples.length() == 0 || self.sample_rate <= 0.0 || power <= 0.0 {
-    return None
+    return (None, 0.0)
   }
   let (nfft, mag2) = self.get_full_power_spectrum()
-  center_of_gravity_from_power_spectrum(
+  centroid_from_power_spectrum(
     mag2,
     nfft~,
     sample_rate=self.sample_rate,

@@ -1,11 +1,15 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 ngan contributors
 
-// Shared result data structures for the ngan acoustic analysis engine.
-//
-// Frame time convention: every analyzer tiles the sound with frames of
-// spacing `dt` starting at time zero, and frame `i` is centered at
-// `t1 + i * dt` with `t1 = 0.5 * dt`.
+// Shared data structures for the ngan acoustic analysis engine.
+
+///|
+/// Position of a padded slice on a recording's time axis, in seconds.
+/// Use the full duration for symmetric frame fitting, then return local times.
+pub(all) struct AnalysisSpan {
+  offset : Double
+  duration : Double
+}
 
 ///|
 /// One pitch measurement. `frequency` is `None` when the Viterbi path

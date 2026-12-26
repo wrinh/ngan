@@ -61,10 +61,7 @@ function sliceSamples(
 export function planAudioChunks(
   totalSamples: number,
   sampleRate: number,
-  options: {
-    chunkDurationSeconds?: number;
-    overlapDurationSeconds?: number;
-  } = {},
+  options: LongAudioAnalysisOptions = {},
 ): AudioChunkDescriptor[] {
   if (totalSamples <= 0 || sampleRate <= 0) {
     return [];
@@ -76,7 +73,7 @@ export function planAudioChunks(
   );
   const chunkSamples = Math.max(1, Math.round(chunkDurationSeconds * sampleRate));
   const overlapSamples = Math.max(
-    0,
+    windowPadding(options, sampleRate),
     Math.round(overlapDurationSeconds * sampleRate),
   );
   const totalChunks = Math.max(1, Math.ceil(totalSamples / chunkSamples));
@@ -90,6 +87,7 @@ export function planAudioChunks(
     chunks.push({
       chunkIndex,
       totalChunks,
+      totalSamples,
       coreStartSample,
       coreEndSample,
       sliceStartSample,
@@ -229,88 +227,201 @@ function findCoreColumnRange(
   return start < 0 ? { start: 0, end: 0, firstTime: null } : { start, end, firstTime };
 }
 
-function trimSpectrogram(
-  sg: Spectrogram,
-  offset: number,
-  coreStart: number,
-  coreEnd: number,
-  isLast: boolean,
-): Spectrogram {
-  const nt = sg.numberOfTimeFrames;
-  const nf = sg.numberOfFrequencyBands;
-  const { start, end, firstTime } = findCoreColumnRange(
-    nt,
-    sg.t1,
-    sg.dt,
-    offset,
-    coreStart,
-    coreEnd,
-    isLast,
-  );
-  const ntOut = end - start;
-  const power = new Float64Array(nf * ntOut);
-  let maxPower = 0;
-  if (ntOut > 0) {
-    const src = sg.power;
-    for (let b = 0; b < nf; b++) {
-      const srcRow = b * nt + start;
-      const dstRow = b * ntOut;
-      power.set(src.subarray(srcRow, srcRow + ntOut), dstRow);
-      for (let j = 0; j < ntOut; j++) {
-        const p = power[dstRow + j]!;
-        if (p > maxPower) maxPower = p;
-      }
-    }
-  }
-  return {
-    t1: firstTime ?? coreStart,
-    dt: sg.dt,
-    numberOfTimeFrames: ntOut,
-    f1: sg.f1,
-    df: sg.df,
-    numberOfFrequencyBands: nf,
-    maxPower,
-    power,
-  };
+type Matrix = Spectrogram | FilterBankMatrix | PowerCepstrogram;
+type MatrixKey = keyof NonNullable<AudioChunkAnalysisResult['columnEdges']>;
+
+function matrixRows(m: Matrix): number {
+  if ('numberOfFilters' in m) return m.numberOfFilters;
+  if ('numberOfQuefrencyBins' in m) return m.numberOfQuefrencyBins;
+  return m.numberOfFrequencyBands;
 }
 
-function trimFilterBank(
-  fb: FilterBankMatrix,
-  offset: number,
-  coreStart: number,
-  coreEnd: number,
-  isLast: boolean,
-): FilterBankMatrix {
-  const nt = fb.numberOfTimeFrames;
-  const nf = fb.numberOfFilters;
+function fromPower(value: number, db: boolean): number {
+  return db ? (value <= 1e-30 ? -300 : 10 * Math.log10(value)) : value;
+}
+
+function toPower(value: number, db: boolean): number {
+  return db ? Math.pow(10, value / 10) : value;
+}
+
+function withColumns<T extends Matrix>(
+  m: T, t1: number, dt: number, cols: number, data: Float64Array,
+): T {
+  const meta = { ...m, t1, dt, numberOfTimeFrames: cols };
+  if ('values' in m) return { ...meta, values: data };
+  let maxPower = 0;
+  for (let i = 0; i < data.length; i++) {
+    if (data[i]! > maxPower) maxPower = data[i]!;
+  }
+  return { ...meta, power: data, maxPower };
+}
+
+// Apply the same power-of-two stride as the WASM readout, but anchor it
+// to the recording's first frame. A core owns each group that starts in it.
+// Forward at most one leading partial sum per row to finish the previous
+// core's last column, even if the stride spans several entire chunks.
+function trimMatrix<T extends Matrix>(
+  m: T,
+  key: MatrixKey,
+  descriptor: AudioChunkDescriptor,
+  chunk: AudioChunkAnalysisResult,
+  maxColumns: number | undefined,
+  fullDuration: number,
+  window: number,
+  recordSize: boolean,
+): T {
+  if (descriptor.totalChunks === 1) return m;
+  const { dt, numberOfTimeFrames: nt } = m;
   const { start, end, firstTime } = findCoreColumnRange(
-    nt,
-    fb.t1,
-    fb.dt,
-    offset,
-    coreStart,
-    coreEnd,
-    isLast,
+    nt, m.t1, dt, descriptor.sliceStartTime, chunk.startTime, chunk.endTime,
+    chunk.chunkIndex === chunk.totalChunks - 1,
   );
-  const ntOut = end - start;
-  const values = new Float64Array(nf * ntOut);
-  if (ntOut > 0) {
-    const src = fb.values;
-    for (let b = 0; b < nf; b++) {
-      const srcRow = b * nt + start;
-      values.set(src.subarray(srcRow, srcRow + ntOut), b * ntOut);
+  const rows = matrixRows(m);
+  const db = 'values' in m;
+  const src = db ? m.values : m.power;
+  let stride = 1;
+  let leading = 0;
+  const total = dt > 0 ? Math.floor((fullDuration - window) / dt) + 1 : 0;
+  if (maxColumns && maxColumns >= 1) {
+    while (total > Math.floor(maxColumns) * stride) stride *= 2;
+    if (firstTime !== null && stride > 1) {
+      const origin = fullDuration / 2 - total * dt / 2 + dt / 2;
+      const index = Math.round((firstTime - origin) / dt);
+      leading = Math.min(end - start, (stride - index % stride) % stride);
     }
   }
-  return {
-    scale: fb.scale,
-    t1: firstTime ?? coreStart,
-    dt: fb.dt,
-    numberOfTimeFrames: ntOut,
-    f1: fb.f1,
-    df: fb.df,
-    numberOfFilters: nf,
-    values,
-  };
+
+  const first = start + leading;
+  const cols = Math.ceil((end - first) / stride);
+  const data = new Float64Array(rows * cols);
+  const prefix = new Float64Array(leading ? rows : 0);
+  for (let row = 0; row < rows; row++) {
+    const base = row * nt;
+    if (stride === 1) {
+      data.set(src.subarray(base + first, base + end), row * cols);
+      continue;
+    }
+    for (let i = start; i < first; i++) {
+      prefix[row]! += toPower(src[base + i]!, db);
+    }
+    for (let col = 0; col < cols; col++) {
+      const lo = first + col * stride;
+      const hi = Math.min(end, lo + stride);
+      let power = 0;
+      for (let i = lo; i < hi; i++) power += toPower(src[base + i]!, db);
+      data[row * cols + col] = fromPower(power / (hi - lo), db);
+    }
+  }
+  if (stride > 1 || recordSize) {
+    (chunk.columnEdges ??= {})[key] = {
+      totalColumns: Math.ceil(total / stride),
+      leading, prefix, lastCount: cols ? end - first - (cols - 1) * stride : 0,
+    };
+  }
+  const t1 = cols ? firstTime! + leading * dt : chunk.startTime;
+  return withColumns(m, t1, dt * stride, cols, data);
+}
+
+// One writer handles both collected chunks and an ordered stream. Only the
+// final band-major matrix and the previous partial column count stay live.
+class MatrixWriter<T extends Matrix> {
+  private ref?: T;
+  private data?: Float64Array;
+  private offset = 0;
+  private lastCount = 0;
+
+  constructor(private key: MatrixKey, private total?: number) {}
+
+  append(chunk: AudioChunkAnalysisResult, m: T | null | undefined): void {
+    if (!m) return;
+    const cols = m.numberOfTimeFrames;
+    const edge = chunk.columnEdges?.[this.key];
+    if (!this.data) {
+      if (!cols || (this.total === undefined && chunk.totalChunks === 1)) {
+        this.ref ??= m;
+        return;
+      }
+      this.total ??= edge?.totalColumns;
+      if (!this.total) throw new RangeError(`Missing ${this.key} recording length`);
+      this.data = new Float64Array(matrixRows(m) * this.total);
+      // Keep only the metadata. Holding m here would retain the first chunk.
+      this.ref = withColumns(m, m.t1, m.dt, 0, new Float64Array());
+    }
+    const ref = this.ref!;
+    const total = this.total!;
+    const rows = matrixRows(ref);
+    if (edge?.leading && this.offset > 0) {
+      const count = this.lastCount + edge.leading;
+      const db = 'values' in ref;
+      for (let row = 0; row < rows; row++) {
+        const i = row * total + this.offset - 1;
+        const sum = toPower(this.data[i]!, db) * this.lastCount + edge.prefix[row]!;
+        this.data[i] = fromPower(sum / count, db);
+      }
+      this.lastCount = count;
+    }
+    if (!cols) return;
+    if (matrixRows(m) !== rows || m.dt !== ref.dt || this.offset + cols > total ||
+        Math.abs(m.t1 - (ref.t1 + this.offset * ref.dt)) > 1e-8) {
+      throw new RangeError(`Cannot merge incompatible ${this.key} frame grids`);
+    }
+    const src = 'values' in m ? m.values : m.power;
+    for (let row = 0; row < rows; row++) {
+      this.data.set(src.subarray(row * cols, (row + 1) * cols), row * total + this.offset);
+    }
+    this.offset += cols;
+    this.lastCount = edge?.lastCount ?? 1;
+  }
+
+  finish(): T | undefined {
+    if (!this.data) return this.ref;
+    if (this.offset !== this.total) throw new RangeError(`Incomplete ${this.key} frame grid`);
+    const ref = this.ref!;
+    return withColumns(ref, ref.t1, ref.dt, this.offset, this.data);
+  }
+}
+
+function mergeMatrix<T extends Matrix>(
+  chunks: AudioChunkAnalysisResult[],
+  key: MatrixKey,
+  pick: (chunk: AudioChunkAnalysisResult) => T | null | undefined,
+): T | undefined {
+  const total = chunks.reduce((n, c) => n + (pick(c)?.numberOfTimeFrames ?? 0), 0);
+  const writer = new MatrixWriter<T>(key, total);
+  for (const c of chunks) writer.append(c, pick(c));
+  return writer.finish();
+}
+
+/** @internal Collect an ordered stream without retaining per-chunk matrices. */
+export async function mergeChunkStream(
+  stream: AsyncIterable<AudioChunkAnalysisResult>,
+  sampleRate: number,
+  duration: number,
+): Promise<LongAudioAnalysisResult> {
+  const sg = new MatrixWriter<Spectrogram>('spectrogram');
+  const mel = new MatrixWriter<FilterBankMatrix>('melSpectrogram');
+  const bark = new MatrixWriter<FilterBankMatrix>('barkSpectrogram');
+  const cep = new MatrixWriter<PowerCepstrogram>('cepstrogram');
+  const tiers: AudioChunkAnalysisResult[] = [];
+  for await (const chunk of stream) {
+    // Leave objects already passed to onChunk untouched.
+    const { spectrogram, melSpectrogram, barkSpectrogram, cpps, columnEdges, ...rest } = chunk;
+    sg.append(chunk, spectrogram);
+    mel.append(chunk, melSpectrogram);
+    bark.append(chunk, barkSpectrogram);
+    cep.append(chunk, cpps?.cepstrogram);
+    tiers.push(cpps ? { ...rest, cpps: { cppsDb: cpps.cppsDb, cepstrogram: null } } : rest);
+  }
+  const result = mergeChunkAnalyses(tiers, sampleRate, duration);
+  result.chunks = [];
+  const spectrogram = sg.finish();
+  const melSpectrogram = mel.finish();
+  const barkSpectrogram = bark.finish();
+  if (spectrogram) result.spectrogram = spectrogram;
+  if (melSpectrogram) result.melSpectrogram = melSpectrogram;
+  if (barkSpectrogram) result.barkSpectrogram = barkSpectrogram;
+  if (result.cpps) result.cpps.cepstrogram = cep.finish() ?? null;
+  return result;
 }
 
 function trimMfcc(
@@ -336,48 +447,28 @@ function trimMfcc(
   };
 }
 
-function trimCepstrogram(
-  pc: PowerCepstrogram,
-  offset: number,
-  coreStart: number,
-  coreEnd: number,
-  isLast: boolean,
-): PowerCepstrogram {
-  const nt = pc.numberOfTimeFrames;
-  const nq = pc.numberOfQuefrencyBins;
-  const { start, end, firstTime } = findCoreColumnRange(
-    nt,
-    pc.t1,
-    pc.dt,
-    offset,
-    coreStart,
-    coreEnd,
-    isLast,
-  );
-  const ntOut = end - start;
-  const power = new Float64Array(nq * ntOut);
-  let maxPower = 0;
-  if (ntOut > 0) {
-    const src = pc.power;
-    for (let q = 0; q < nq; q++) {
-      const srcRow = q * nt + start;
-      const dstRow = q * ntOut;
-      power.set(src.subarray(srcRow, srcRow + ntOut), dstRow);
-      for (let j = 0; j < ntOut; j++) {
-        const p = power[dstRow + j]!;
-        if (p > maxPower) maxPower = p;
-      }
+// Match analysis/perturbation.mbt voice_breaks. Only internal gaps count as
+// breaks, but long leading and trailing gaps also contribute to the degree.
+function voiceBreaks(pulses: number[], start: number, end: number, period: number) {
+  let count = 0;
+  let duration = 0;
+  if (pulses.length < 2) {
+    return { numberOfVoiceBreaks: 0, degreeOfVoiceBreaks: end > start ? 1 : 0 };
+  }
+  for (let i = 1; i < pulses.length; i++) {
+    const gap = pulses[i]! - pulses[i - 1]!;
+    if (gap > period) {
+      count++;
+      duration += gap;
     }
   }
+  const leading = pulses[0]! - start;
+  const trailing = end - pulses[pulses.length - 1]!;
+  if (leading > period) duration += leading;
+  if (trailing > period) duration += trailing;
   return {
-    t1: firstTime ?? coreStart,
-    dt: pc.dt,
-    numberOfTimeFrames: ntOut,
-    q1: pc.q1,
-    dq: pc.dq,
-    numberOfQuefrencyBins: nq,
-    maxPower,
-    power,
+    numberOfVoiceBreaks: count,
+    degreeOfVoiceBreaks: end > start ? Math.min(1, duration / (end - start)) : 0,
   };
 }
 
@@ -387,6 +478,7 @@ function trimVoiceReport(
   coreStart: number,
   coreEnd: number,
   isLast: boolean,
+  period: number,
 ): VoiceReport {
   const pulses: number[] = [];
   for (const p of vr.pulses) {
@@ -395,7 +487,7 @@ function trimVoiceReport(
       pulses.push(t);
     }
   }
-  return { ...vr, pulses };
+  return { ...vr, pulses, ...voiceBreaks(pulses, coreStart, coreEnd, period) };
 }
 
 function resolveOpt<T>(
@@ -408,6 +500,53 @@ function resolveOpt<T>(
   if (opt === false) return null;
   if (opt === true) return {} as T;
   return opt;
+}
+
+// Even when the requested tracking overlap is zero, each core frame needs
+// enough input on both sides to cover its physical analysis window.
+function windowPadding(options: LongAudioAnalysisOptions, sampleRate: number): number {
+  const intensity = resolveOpt<IntensityOptions>(options.intensity, true);
+  const pitch = resolveOpt<PitchOptions>(options.pitch, true);
+  const formants = resolveOpt<FormantOptions>(options.formants, true);
+  const hnr = resolveOpt<HarmonicityOptions>(options.harmonicity, false);
+  const voice = resolveOpt<VoiceReportOptions>(options.voiceReport, false);
+  const cpps = resolveOpt<CppsOptions>(options.cpps, false);
+  let seconds = 0;
+  // Praat's forward CC template starts at the sample at or just before
+  // the physical left edge. Allow one extra sample when slicing the core.
+  const ccPadding = 1 / sampleRate;
+  if (intensity) seconds = Math.max(seconds, 3.2 / (intensity.minPitch || 100) + 1 / sampleRate);
+  if (pitch) {
+    const filtered = pitch.method === 'filtered_ac';
+    const periods = pitch.method === 'cc' ? 1 : filtered && pitch.veryAccurate ? 3 : 1.5;
+    seconds = Math.max(seconds, periods / (pitch.pitchFloor || (filtered ? 50 : 75))
+      + (pitch.method === 'cc' ? ccPadding : 0));
+  }
+  if (hnr) {
+    const cc = hnr.method === 'cc';
+    const periods = cc ? Math.max(1, ((hnr.periodsPerWindow ?? 1) + 1) / 2) : hnr.periodsPerWindow ?? 4.5;
+    seconds = Math.max(seconds, periods / (hnr.minPitch || 75) + (cc ? ccPadding : 0));
+  }
+  if (voice) seconds = Math.max(seconds, 4.5 / (voice.pitchFloor || 75));
+  // Include the sinc kernel and the preceding pre-emphasis sample.
+  function includeResampledWindow(half: number, rate: number) {
+    if (!(rate > 0)) return;
+    const taps = rate === sampleRate ? 0 : 32 / Math.min(sampleRate, 0.94 * rate);
+    seconds = Math.max(seconds, half + taps + 2 / rate);
+  }
+  if (formants) {
+    includeResampledWindow(formants.windowLength ?? 0.025, 2 * (formants.maxFormantFreq ?? 5500));
+  }
+  if (cpps) {
+    includeResampledWindow(3 / (cpps.pitchFloor || 60),
+      Math.min(sampleRate, 2 * (cpps.maximumFrequency ?? 5000)));
+  }
+  for (const opt of [options.melSpectrogram, options.barkSpectrogram, options.mfcc]) {
+    if (opt) seconds = Math.max(seconds, opt === true ? 0.015 : opt.windowLength ?? 0.015);
+  }
+  const sg = resolveOpt<SpectrogramOptions>(options.spectrogram, false);
+  if (sg) seconds = Math.max(seconds, sg.windowLength ?? 0.005);
+  return Math.ceil(seconds * sampleRate);
 }
 
 /**
@@ -426,6 +565,9 @@ export function analyzeAudioChunkSlice(
   engine.writeSamples(slice);
 
   const offset = descriptor.sliceStartTime;
+  if (descriptor.totalChunks > 1 && descriptor.totalSamples !== undefined) {
+    engine.exports.begin_chunk?.(sampleRate, offset, descriptor.totalSamples / sampleRate);
+  }
   const isLast = descriptor.chunkIndex === descriptor.totalChunks - 1;
   const out: AudioChunkAnalysisResult = {
     chunkIndex: descriptor.chunkIndex,
@@ -471,12 +613,15 @@ export function analyzeAudioChunkSlice(
 
   const vrOpts = resolveOpt<VoiceReportOptions>(options.voiceReport, false);
   if (vrOpts) {
+    // Voice breaks use a fixed 1.25 factor, independent of the jitter filter.
+    out.voiceBreakPeriod = 1.25 / (vrOpts.pitchFloor || 75);
     out.voiceReport = trimVoiceReport(
       engine.analyzeActiveVoiceReport(sampleRate, vrOpts),
       offset,
       descriptor.coreStartTime,
       descriptor.coreEndTime,
       isLast,
+      out.voiceBreakPeriod,
     );
   }
 
@@ -493,30 +638,32 @@ export function analyzeAudioChunkSlice(
   }
 
   const cppsOpts = resolveOpt<CppsOptions>(options.cpps, false);
+  // Trim at native resolution first. A per-slice cap would give the
+  // short final slice a different stride and would average in overlap.
+  const total = descriptor.totalSamples ?? slice.length;
+  const recordSize = options.retainChunks === false && options.mergeResults !== false;
+  function nativeOptions<T extends { maxTimeColumns?: number }>(opts: T) {
+    return descriptor.totalChunks === 1 ? opts : { ...opts, maxTimeColumns: 0 };
+  }
   if (cppsOpts) {
-    const rawCpps = engine.analyzeActiveCpps(sampleRate, cppsOpts);
+    const raw = engine.analyzeActiveCpps(sampleRate, nativeOptions(cppsOpts));
+    const rate = Math.min(sampleRate, 2 * (cppsOpts.maximumFrequency ?? 5000));
+    const window = 2 * Math.floor((6 / (cppsOpts.pitchFloor ?? 60)) * rate / 2);
     out.cpps = {
-      cppsDb: rawCpps.cppsDb,
-      cepstrogram: rawCpps.cepstrogram
-        ? trimCepstrogram(
-            rawCpps.cepstrogram,
-            offset,
-            descriptor.coreStartTime,
-            descriptor.coreEndTime,
-            isLast,
-          )
+      cppsDb: raw.cppsDb,
+      cepstrogram: raw.cepstrogram
+        ? trimMatrix(raw.cepstrogram, 'cepstrogram', descriptor, out,
+            cppsOpts.maxTimeColumns, Math.round(total * (rate / sampleRate)) / rate, window / rate, recordSize)
         : null,
     };
   }
 
   const sgOpts = resolveOpt<SpectrogramOptions>(options.spectrogram, false);
   if (sgOpts) {
-    out.spectrogram = trimSpectrogram(
-      engine.analyzeActiveSpectrogram(sampleRate, sgOpts),
-      offset,
-      descriptor.coreStartTime,
-      descriptor.coreEndTime,
-      isLast,
+    out.spectrogram = trimMatrix(
+      engine.analyzeActiveSpectrogram(sampleRate, nativeOptions(sgOpts)),
+      'spectrogram', descriptor, out, sgOpts.maxTimeColumns,
+      total * (1 / sampleRate), 2 * (sgOpts.windowLength ?? 0.005), recordSize,
     );
   }
 
@@ -540,23 +687,17 @@ export function analyzeAudioChunkSlice(
     };
     engine.prepareActiveMelAndBark(sampleRate, effectiveMel, barkOpts);
   }
-  if (melOpts) {
-    out.melSpectrogram = trimFilterBank(
-      engine.analyzeActiveMelSpectrogram(sampleRate, melOpts),
-      offset,
-      descriptor.coreStartTime,
-      descriptor.coreEndTime,
-      isLast,
-    );
-  }
-  if (barkOpts) {
-    out.barkSpectrogram = trimFilterBank(
-      engine.analyzeActiveBarkSpectrogram(sampleRate, barkOpts),
-      offset,
-      descriptor.coreStartTime,
-      descriptor.coreEndTime,
-      isLast,
-    );
+  for (const [key, opts] of [
+    ['melSpectrogram', melOpts], ['barkSpectrogram', barkOpts],
+  ] as const) {
+    if (!opts) continue;
+    const native = nativeOptions(opts);
+    const fb = key === 'melSpectrogram'
+      ? engine.analyzeActiveMelSpectrogram(sampleRate, native)
+      : engine.analyzeActiveBarkSpectrogram(sampleRate, native);
+    const window = 2 * Math.floor((opts.windowLength ?? 0.015) * sampleRate);
+    out[key] = trimMatrix(fb, key, descriptor, out, opts.maxTimeColumns,
+      total * (1 / sampleRate), window * (1 / sampleRate), recordSize);
   }
   if (mfccOpts) {
     out.mfcc = trimMfcc(
@@ -570,6 +711,13 @@ export function analyzeAudioChunkSlice(
 
   const spectralOpts = resolveOpt<SpectralOptions>(options.spectral, false);
   if (spectralOpts) {
+    // A spectrum is for the entire input buffer. Exclude tracking margins
+    // before the FFT so overlap cannot double-count a loud transient.
+    const start = descriptor.coreStartSample - descriptor.sliceStartSample;
+    const end = descriptor.coreEndSample - descriptor.sliceStartSample;
+    if (start !== 0 || end !== slice.length) {
+      engine.writeSamples(sliceSamples(slice, start, end));
+    }
     out.spectral = engine.analyzeActiveSpectral(sampleRate, spectralOpts);
   }
 
@@ -592,7 +740,9 @@ export function analyzeAudioChunk(
     descriptor.sliceStartSample,
     descriptor.sliceEndSample,
   );
-  return analyzeAudioChunkSlice(engine, slice, sampleRate, descriptor, options);
+  return analyzeAudioChunkSlice(engine, slice, sampleRate, {
+    ...descriptor, totalSamples: samples.length,
+  }, options);
 }
 
 /**
@@ -668,105 +818,12 @@ export function mergeChunkAnalyses(
     };
   }
 
-  if (chunks.some((c) => c.spectrogram !== undefined)) {
-    const valid = chunks
-      .map((c) => c.spectrogram)
-      .filter((s): s is Spectrogram => Boolean(s && s.numberOfTimeFrames > 0));
-    if (valid.length > 0) {
-      const ref = valid[0]!;
-      const nf = ref.numberOfFrequencyBands;
-      const totalCols = valid.reduce((s, sg) => s + sg.numberOfTimeFrames, 0);
-      const power = new Float64Array(nf * totalCols);
-      let maxPower = 0;
-      let colOffset = 0;
-      for (const sg of valid) {
-        const cols = sg.numberOfTimeFrames;
-        const bands = Math.min(nf, sg.numberOfFrequencyBands);
-        if (sg.maxPower > maxPower) maxPower = sg.maxPower;
-        for (let b = 0; b < bands; b++) {
-          power.set(
-            sg.power.subarray(b * cols, (b + 1) * cols),
-            b * totalCols + colOffset,
-          );
-        }
-        colOffset += cols;
-      }
-      result.spectrogram = {
-        t1: ref.t1,
-        dt: ref.dt,
-        numberOfTimeFrames: totalCols,
-        f1: ref.f1,
-        df: ref.df,
-        numberOfFrequencyBands: nf,
-        maxPower,
-        power,
-      };
-    } else {
-      result.spectrogram = {
-        t1: 0,
-        dt: 0,
-        numberOfTimeFrames: 0,
-        f1: 0,
-        df: 0,
-        numberOfFrequencyBands: 0,
-        maxPower: 0,
-        power: new Float64Array(0),
-      };
-    }
-  }
-
-  const mergeFb = (pick: (c: AudioChunkAnalysisResult) => FilterBankMatrix | undefined, fallbackScale: 'mel' | 'bark'): FilterBankMatrix | undefined => {
-    const all = chunks.map(pick);
-    if (!all.some((x) => x !== undefined)) return undefined;
-    const valid = all.filter((x): x is FilterBankMatrix =>
-      Boolean(x && x.numberOfTimeFrames > 0),
-    );
-    if (valid.length === 0) {
-      return {
-        scale: fallbackScale,
-        t1: 0,
-        dt: 0,
-        numberOfTimeFrames: 0,
-        f1: 0,
-        df: 0,
-        numberOfFilters: 0,
-        values: new Float64Array(0),
-      };
-    }
-    const ref = valid[0]!;
-    const nf = ref.numberOfFilters;
-    const totalCols = valid.reduce((s, fb) => s + fb.numberOfTimeFrames, 0);
-    const values = new Float64Array(nf * totalCols);
-    values.fill(-300);
-    let colOffset = 0;
-    for (const fb of valid) {
-      const cols = fb.numberOfTimeFrames;
-      const bands = Math.min(nf, fb.numberOfFilters);
-      for (let b = 0; b < bands; b++) {
-        values.set(
-          fb.values.subarray(b * cols, (b + 1) * cols),
-          b * totalCols + colOffset,
-        );
-      }
-      colOffset += cols;
-    }
-    return {
-      scale: ref.scale,
-      t1: ref.t1,
-      dt: ref.dt,
-      numberOfTimeFrames: totalCols,
-      f1: ref.f1,
-      df: ref.df,
-      numberOfFilters: nf,
-      values,
-    };
-  };
-
-  const melMerged = mergeFb((c) => c.melSpectrogram, 'mel');
-  if (melMerged) result.melSpectrogram = melMerged;
-
-  const barkMerged = mergeFb((c) => c.barkSpectrogram, 'bark');
-  if (barkMerged) result.barkSpectrogram = barkMerged;
+  const sg = mergeMatrix(chunks, 'spectrogram', c => c.spectrogram);
+  if (sg) result.spectrogram = sg;
+  const mel = mergeMatrix(chunks, 'melSpectrogram', c => c.melSpectrogram);
+  if (mel) result.melSpectrogram = mel;
+  const bark = mergeMatrix(chunks, 'barkSpectrogram', c => c.barkSpectrogram);
+  if (bark) result.barkSpectrogram = bark;
 
   if (chunks.some((c) => c.mfcc !== undefined)) {
     const first = chunks.find((c) => c.mfcc && c.mfcc.frames.length > 0)?.mfcc;
@@ -786,7 +843,6 @@ export function mergeChunkAnalyses(
   if (chunks.some((c) => c.cpps !== undefined)) {
     let dbSum = 0;
     let dbWeight = 0;
-    const cepChunks: PowerCepstrogram[] = [];
     for (const c of chunks) {
       if (!c.cpps) continue;
       if (c.cpps.cppsDb !== null && Number.isFinite(c.cpps.cppsDb)) {
@@ -794,44 +850,10 @@ export function mergeChunkAnalyses(
         dbSum += c.cpps.cppsDb * w;
         dbWeight += w;
       }
-      if (c.cpps.cepstrogram && c.cpps.cepstrogram.numberOfTimeFrames > 0) {
-        cepChunks.push(c.cpps.cepstrogram);
-      }
-    }
-    let mergedCep: PowerCepstrogram | null = null;
-    if (cepChunks.length > 0) {
-      const ref = cepChunks[0]!;
-      const nq = ref.numberOfQuefrencyBins;
-      const totalCols = cepChunks.reduce((s, p) => s + p.numberOfTimeFrames, 0);
-      const power = new Float64Array(nq * totalCols);
-      let maxPower = 0;
-      let colOffset = 0;
-      for (const pc of cepChunks) {
-        const cols = pc.numberOfTimeFrames;
-        const qBins = Math.min(nq, pc.numberOfQuefrencyBins);
-        if (pc.maxPower > maxPower) maxPower = pc.maxPower;
-        for (let q = 0; q < qBins; q++) {
-          power.set(
-            pc.power.subarray(q * cols, (q + 1) * cols),
-            q * totalCols + colOffset,
-          );
-        }
-        colOffset += cols;
-      }
-      mergedCep = {
-        t1: ref.t1,
-        dt: ref.dt,
-        numberOfTimeFrames: totalCols,
-        q1: ref.q1,
-        dq: ref.dq,
-        numberOfQuefrencyBins: nq,
-        maxPower,
-        power,
-      };
     }
     result.cpps = {
       cppsDb: dbWeight > 0 ? dbSum / dbWeight : null,
-      cepstrogram: mergedCep,
+      cepstrogram: mergeMatrix(chunks, 'cepstrogram', c => c.cpps?.cepstrogram) ?? null,
     };
   }
 
@@ -855,16 +877,13 @@ export function mergeChunkAnalyses(
     const pulses: number[] = [];
     let unvoicedSum = 0;
     let unvoicedWeight = 0;
-    let totalBreaks = 0;
-    let breakDegSum = 0;
+    const period = chunks.find(c => c.voiceBreakPeriod !== undefined)?.voiceBreakPeriod ?? 1.25 / 75;
     for (const c of chunks) {
       if (!c.voiceReport) continue;
-      pulses.push(...c.voiceReport.pulses);
+      for (const pulse of c.voiceReport.pulses) pulses.push(pulse);
       const w = Math.max(c.duration, 1e-6);
       unvoicedSum += c.voiceReport.fractionLocallyUnvoiced * w;
-      breakDegSum += c.voiceReport.degreeOfVoiceBreaks * w;
       unvoicedWeight += w;
-      totalBreaks += c.voiceReport.numberOfVoiceBreaks;
     }
     result.voiceReport = {
       pulses,
@@ -872,8 +891,7 @@ export function mergeChunkAnalyses(
       meanHnrDb: weightedAvg((v) => v.meanHnrDb),
       fractionLocallyUnvoiced:
         unvoicedWeight > 0 ? unvoicedSum / unvoicedWeight : 0,
-      numberOfVoiceBreaks: totalBreaks,
-      degreeOfVoiceBreaks: unvoicedWeight > 0 ? breakDegSum / unvoicedWeight : 0,
+      ...voiceBreaks(pulses, 0, totalDuration, period),
       jitter: {
         localRel: weightedAvg((v) => v.jitter.localRel),
         localAbs: weightedAvg((v) => v.jitter.localAbs),
@@ -895,7 +913,7 @@ export function mergeChunkAnalyses(
   if (chunks.some((c) => c.spectral !== undefined)) {
     const valid = chunks.filter(
       (c): c is AudioChunkAnalysisResult & { spectral: SpectralAnalysis } =>
-        Boolean(c.spectral && c.spectral.ltas.values.length > 0),
+        c.spectral !== undefined,
     );
     if (valid.length > 0) {
       const ref = valid[0]!.spectral;
@@ -915,8 +933,12 @@ export function mergeChunkAnalyses(
           c.spectral.centerOfGravityHz !== null &&
           Number.isFinite(c.spectral.centerOfGravityHz)
         ) {
-          cogSum += c.spectral.centerOfGravityHz * w;
-          cogW += w;
+          // Older WASM exports lack the FFT denominator. Use integrated LTAS
+          // energy as a fallback for their full-band, power-weighted centroid.
+          const weight = c.spectral.centerOfGravityWeight ??
+            w * vals.reduce((sum, db) => sum + Math.pow(10, db / 10), 0);
+          cogSum += c.spectral.centerOfGravityHz * weight;
+          cogW += weight;
         }
       }
       const values = new Array<number>(nBins);
@@ -927,6 +949,7 @@ export function mergeChunkAnalyses(
       result.spectral = {
         ltas: { f1: ref.ltas.f1, df: ref.ltas.df, values },
         centerOfGravityHz: cogW > 0 ? cogSum / cogW : null,
+        centerOfGravityWeight: cogW,
       };
     }
   }
@@ -1013,11 +1036,13 @@ export async function analyzeLongAudio(
   sampleRate: number,
   options: LongAudioAnalysisOptions = {},
 ): Promise<LongAudioAnalysisResult> {
-  const chunks: AudioChunkAnalysisResult[] = [];
-  for await (const chunk of streamLongAudio(engine, samples, sampleRate, options)) {
-    chunks.push(chunk);
-  }
   const totalDuration = sampleRate > 0 ? samples.length / sampleRate : 0;
+  const stream = streamLongAudio(engine, samples, sampleRate, options);
+  if (options.retainChunks === false && options.mergeResults !== false) {
+    return mergeChunkStream(stream, sampleRate, totalDuration);
+  }
+  const chunks: AudioChunkAnalysisResult[] = [];
+  for await (const chunk of stream) chunks.push(chunk);
   if (options.mergeResults === false) {
     return {
       sampleRate,

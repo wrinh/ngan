@@ -174,6 +174,7 @@ fn filterbank_spectrogram(
   distance_between_filters~ : Double,
   maximum_frequency~ : Double,
   use_bark~ : Bool,
+  span? : @types.AnalysisSpan,
 ) -> @types.FilterBankMatrix {
   let nx = samples.length()
   if nx == 0 ||
@@ -185,16 +186,21 @@ fn filterbank_spectrogram(
   }
   let dx = 1.0 / sample_rate
   let dur = nx.to_double() * dx
+  let span = span.map(s => {
+    ..s,
+    duration: @math.floor(s.duration * sample_rate + 0.5) * dx,
+  })
   let physical_width = 2.0 * window_length
   let halfnsamp = @math.floor_int(physical_width * sample_rate) / 2
   let nwin = halfnsamp * 2
   if halfnsamp < 2 || nwin < 4 {
     return empty_filterbank_matrix()
   }
-  guard short_term_analysis(dur, nwin.to_double() * dx, time_step) is Some(sa) else {
+  guard short_term_analysis(dur, nwin.to_double() * dx, time_step, span?)
+    is Some(sa) else {
     return empty_filterbank_matrix()
   }
-  let (nframes, t1) = sa
+  let { count: nframes, t1, .. } = sa
   let raw_nfft = @dsp.next_pow2(nwin)
   let nfft = if raw_nfft < 256 { 256 } else { raw_nfft }
   let half_nfft = nfft / 2
@@ -223,8 +229,7 @@ fn filterbank_spectrogram(
   let energy_scale = 1.0 / (windowssq * nfft.to_double())
   let db_scale = 10.0 / @math.LN10
   for iframe in 0..<nframes {
-    let t = t1 + iframe.to_double() * time_step
-    let lo = low_index(t, sample_rate)
+    let lo = sa.low_index(iframe, sample_rate)
     let start = lo + 1 - halfnsamp
     let mut mean = 0.0
     if start >= 0 && start + nwin <= nx {
@@ -289,6 +294,7 @@ pub fn mel_and_bark_spectrogram(
   bark_first_filter~ : Double = 1.0,
   bark_distance~ : Double = 1.0,
   bark_max_freq~ : Double = 0.0,
+  span? : @types.AnalysisSpan,
 ) -> (@types.FilterBankMatrix, @types.FilterBankMatrix) {
   let nx = samples.length()
   if nx == 0 || sample_rate <= 0.0 || window_length <= 0.0 || time_step <= 0.0 {
@@ -296,16 +302,21 @@ pub fn mel_and_bark_spectrogram(
   }
   let dx = 1.0 / sample_rate
   let dur = nx.to_double() * dx
+  let span = span.map(s => {
+    ..s,
+    duration: @math.floor(s.duration * sample_rate + 0.5) * dx,
+  })
   let physical_width = 2.0 * window_length
   let halfnsamp = @math.floor_int(physical_width * sample_rate) / 2
   let nwin = halfnsamp * 2
   if halfnsamp < 2 || nwin < 4 {
     return (empty_filterbank_matrix(), empty_filterbank_matrix())
   }
-  guard short_term_analysis(dur, nwin.to_double() * dx, time_step) is Some(sa) else {
+  guard short_term_analysis(dur, nwin.to_double() * dx, time_step, span?)
+    is Some(sa) else {
     return (empty_filterbank_matrix(), empty_filterbank_matrix())
   }
-  let (nframes, t1) = sa
+  let { count: nframes, t1, .. } = sa
   let raw_nfft = @dsp.next_pow2(nwin)
   let nfft = if raw_nfft < 256 { 256 } else { raw_nfft }
   let half_nfft = nfft / 2
@@ -340,8 +351,7 @@ pub fn mel_and_bark_spectrogram(
   let energy_scale = 1.0 / (windowssq * nfft.to_double())
   let db_scale = 10.0 / @math.LN10
   for iframe in 0..<nframes {
-    let t = t1 + iframe.to_double() * time_step
-    let lo = low_index(t, sample_rate)
+    let lo = sa.low_index(iframe, sample_rate)
     let start = lo + 1 - halfnsamp
     let mut mean = 0.0
     if start >= 0 && start + nwin <= nx {
@@ -428,9 +438,11 @@ pub fn mel_spectrogram(
   position_of_first_filter~ : Double = 100.0,
   distance_between_filters~ : Double = 100.0,
   maximum_frequency~ : Double = 0.0,
+  span? : @types.AnalysisSpan,
 ) -> @types.FilterBankMatrix {
   filterbank_spectrogram(
     samples,
+    span?,
     sample_rate~,
     window_length~,
     time_step~,
@@ -453,9 +465,11 @@ pub fn bark_spectrogram(
   position_of_first_filter~ : Double = 1.0,
   distance_between_filters~ : Double = 1.0,
   maximum_frequency~ : Double = 0.0,
+  span? : @types.AnalysisSpan,
 ) -> @types.FilterBankMatrix {
   filterbank_spectrogram(
     samples,
+    span?,
     sample_rate~,
     window_length~,
     time_step~,

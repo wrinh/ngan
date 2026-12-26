@@ -207,6 +207,18 @@ test "pitch_filtered_ac tracks 220 Hz sine and harmonic complex and rejects sile
   assert_true(approx(m, 220.0, 0.5))
 
   let pt_acc = pitch_filtered_ac(x, sample_rate=fs, very_accurate=true)
+  assert_true(approx(pt_acc.dt, 0.015, 1.0e-12))
+  assert_eq(pt_acc.frames.length(), 59)
+  let short = pitch_filtered_ac(
+    sine_fa(3200, fs, 220.0, 1.0, 0.0),
+    sample_rate=fs,
+    very_accurate=true,
+  )
+  assert_eq(short.frames.length(), 6)
+  let ctx = AnalysisContext::new(x, sample_rate=fs)
+  let _ = ctx.pitch_filtered_ac(very_accurate=true)
+  let explicit = ctx.pitch_filtered_ac(very_accurate=true, time_step=0.03)
+  assert_true(approx(explicit.dt, 0.03, 1.0e-12))
   guard pt_acc.mean() is Some(m_acc) else {
     fail("expected voiced very_accurate filtered_ac pitch")
   }
@@ -392,4 +404,37 @@ test "refine_peak converges accurately on asymmetric autocorrelation peaks" {
   }
   assert_true(approx(lag_brent, best_x, 2.0e-4))
   assert_true(approx(val_brent, best_v, 1.0e-8))
+}
+
+///|
+test "stream contexts reuse workspaces but invalidate sample-dependent tiers" {
+  let fs = 16000.0
+  let x = sine_fa(1600, fs, 220.0, 0.5, 0.0)
+  let ctx = AnalysisContext::new(x, sample_rate=fs, reuse_buffers=true)
+  let old = ctx.pitch_ac()
+  let _ = ctx.intensity()
+  let _ = ctx.formants()
+  let scratch = ctx.buffers.unwrap()
+  let win = scratch.intensity_window.unwrap()
+  let ac = scratch.pitch.unwrap()
+  let form = scratch.formants.unwrap()
+
+  let second = sine_fa(1600, fs, 320.0, 0.1, 0.0)
+  second.blit_to(x, len=x.length())
+  ctx.clear_cache()
+  let fresh = ctx.pitch_ac()
+  let _ = ctx.intensity()
+  let _ = ctx.formants()
+  assert_true(approx(old.mean().unwrap(), 220.0, 0.5))
+  assert_true(approx(fresh.mean().unwrap(), 320.0, 0.5))
+  assert_true(physical_equal(win, scratch.intensity_window.unwrap()))
+  assert_true(physical_equal(ac.rplan, scratch.pitch.unwrap().rplan))
+  assert_true(physical_equal(ac.rx, scratch.pitch.unwrap().rx))
+  assert_true(physical_equal(form.burg, scratch.formants.unwrap().burg))
+  let _ = ctx.intensity(min_pitch=120.0)
+  let _ = ctx.pitch_ac(pitch_floor=100.0)
+  let _ = ctx.formants(max_num_formants=3)
+  assert_false(physical_equal(win, scratch.intensity_window.unwrap()))
+  assert_false(physical_equal(ac.rplan, scratch.pitch.unwrap().rplan))
+  assert_false(physical_equal(form.burg, scratch.formants.unwrap().burg))
 }

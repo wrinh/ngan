@@ -605,8 +605,8 @@ export class NganEngine {
     const timeStep = options.timeStep ?? 0.01;
     const minPitch = options.minPitch ?? 75.0;
     const silenceThreshold = options.silenceThreshold ?? 0.1;
-    const periodsPerWindow = options.periodsPerWindow ?? 4.5;
     const useCc = options.method === 'cc' ? 1 : 0;
+    const periodsPerWindow = options.periodsPerWindow ?? (useCc ? 1.0 : 4.5);
     if (
       typeof this.exports.analyze_harmonicity_flat_json === 'function' &&
       this.hasMatrixReadout()
@@ -1140,6 +1140,7 @@ export class NganEngine {
         df: number;
         len: number;
         centerOfGravityHz: number | null;
+        centerOfGravityWeight?: number;
       };
       const raw = this.readOutMatrixF64();
       const values = new Array<number>(raw.length);
@@ -1149,6 +1150,7 @@ export class NganEngine {
       return {
         ltas: { f1: meta.f1, df: meta.df, values },
         centerOfGravityHz: meta.centerOfGravityHz,
+        centerOfGravityWeight: meta.centerOfGravityWeight,
       };
     }
     const json = this.exports.analyze_spectral_json(
