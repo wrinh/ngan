@@ -2,8 +2,8 @@
 // Copyright (C) 2026 ngan contributors
 
 // Praat `To PowerCepstrogram...` and `PowerCepstrogram: Get CPPS...`
-// (Smoothed Cepstral Peak Prominence), ported from dwtools/Cepstrum.cpp
-// and dwtools/Sound_and_Cepstrum.cpp.
+// (Smoothed Cepstral Peak Prominence), ported from LPC/PowerCepstrogram.cpp
+// and LPC/Sound_to_PowerCepstrogram.cpp.
 
 ///|
 fn empty_power_cepstrogram() -> @types.PowerCepstrogram {
@@ -30,35 +30,32 @@ pub fn power_cepstrogram_from_preprocessed(
   pitch_floor~ : Double = 60.0,
   time_step~ : Double = 0.002,
   span? : @types.AnalysisSpan,
+  input_duration? : Double,
 ) -> @types.PowerCepstrogram {
   let n = data.length()
   if n < 4 || fs <= 0.0 || pitch_floor <= 0.0 || time_step <= 0.0 {
     return empty_power_cepstrogram()
   }
   let w_phys = 6.0 / pitch_floor
-  let halfnsamp = @math.floor_int(w_phys * fs) / 2
-  let nwin = halfnsamp * 2
-  if halfnsamp < 2 || nwin < 4 {
+  let nwin = @math.round_int(w_phys * fs)
+  if nwin < 4 {
     return empty_power_cepstrogram()
   }
-  let dur = resampled_slice_duration(n, fs, span)
-  guard short_term_analysis(dur, nwin.to_double() / fs, time_step, span?)
-    is Some(sa) else {
+  guard resampled_grid(
+      n,
+      fs,
+      w_phys,
+      time_step,
+      span,
+      input_duration,
+      burg=false,
+    )
+    is Some((sa, x1)) else {
     return empty_power_cepstrogram()
   }
   let { count: nframes, t1, .. } = sa
-  let win = @dsp.gaussian_window(nwin)
-  let mut windowssq = 0.0
-  for i in 0..<nwin {
-    windowssq += win[i] * win[i]
-  }
-  if windowssq <= 0.0 {
-    return empty_power_cepstrogram()
-  }
-  let min_q_samples = @math.ceil_int(2.0 * fs / pitch_floor) + 4
-  let min_len = if nwin > min_q_samples { nwin } else { min_q_samples }
-  let raw_nfft = @dsp.next_pow2(min_len)
-  let nfft = if raw_nfft < 512 { 512 } else { raw_nfft }
+  let win = sound_gaussian(nwin)
+  let nfft = @dsp.next_pow2(nwin)
   let half_nfft = nfft / 2
   let nq = half_nfft + 1
   let dq = 1.0 / fs
@@ -67,10 +64,9 @@ pub fn power_cepstrogram_from_preprocessed(
   let log_spec : FixedArray[Double] = FixedArray::make(nq, 0.0)
   let cep_out : FixedArray[Double] = FixedArray::make(nq, 0.0)
   let power : FixedArray[Double] = FixedArray::make(nq * nframes, 0.0)
-  let psd_scale = 1.0 / (windowssq * fs * nfft.to_double())
+  let psd_scale = 2.0 * dq * dq
   for iframe in 0..<nframes {
-    let lo = sa.low_index(iframe, fs)
-    let start = lo + 1 - halfnsamp
+    let start = sa.window_start(iframe, w_phys, fs, x1~)
     let mut mean = 0.0
     if start >= 0 && start + nwin <= n {
       for k in 0..<nwin {
@@ -81,17 +77,13 @@ pub fn power_cepstrogram_from_preprocessed(
         frame_buf[k] = (data[start + k] - mean) * win[k]
       }
     } else {
-      let mut count = 0
       for k in 0..<nwin {
         let idx = start + k
         if idx >= 0 && idx < n {
           mean += data[idx]
-          count += 1
         }
       }
-      if count > 0 {
-        mean /= count.to_double()
-      }
+      mean /= nwin.to_double()
       for k in 0..<nwin {
         let idx = start + k
         let v = if idx >= 0 && idx < n { data[idx] - mean } else { 0.0 }
@@ -101,11 +93,11 @@ pub fn power_cepstrogram_from_preprocessed(
     rplan.forward_power(frame_buf, nwin, log_spec)
     for k in 0..<=half_nfft {
       let p = log_spec[k] * psd_scale
-      log_spec[k] = @math.ln(if p > 1.0e-30 { p } else { 1.0e-30 })
+      log_spec[k] = @math.ln(p + 1.0e-300)
     }
     rplan.inverse_real_even(log_spec, cep_out, nq)
     for q in 0..<nq {
-      let c = cep_out[q]
+      let c = cep_out[q] * fs
       power[q * nframes + iframe] = c * c
     }
   }
@@ -123,7 +115,7 @@ pub fn power_cepstrogram_from_preprocessed(
 ///|
 /// Compute a Praat-compatible `PowerCepstrogram` from `samples`.
 ///
-/// Resamples to `2 * min(maximum_frequency, fs / 2)`, applies optional
+/// Resamples to `2 * maximum_frequency`, applies optional
 /// first-order pre-emphasis (`pre_emphasis_from`), windows each frame
 /// with a Gaussian window spanning `6 / pitch_floor` s (effective length
 /// `3 / pitch_floor`), and computes the squared real cepstrum of the log
@@ -144,9 +136,7 @@ pub fn power_cepstrogram(
     maximum_frequency <= 0.0 {
     return empty_power_cepstrogram()
   }
-  let nyquist_in = 0.5 * sample_rate
-  let fmax = @math.dmin(maximum_frequency, nyquist_in)
-  let target_fs = 2.0 * fmax
+  let target_fs = 2.0 * maximum_frequency
   let same_rate = @math.abs(sample_rate - target_fs) < 1.0e-9 * sample_rate
   let data : FixedArray[Double] = if same_rate {
     let copy = FixedArray::make(nx, 0.0)
@@ -155,7 +145,7 @@ pub fn power_cepstrogram(
     }
     copy
   } else {
-    @dsp.sinc_resample(samples, ratio=target_fs / sample_rate)
+    @dsp.praat_resample(samples, fs_in=sample_rate, fs_out=target_fs)
   }
   let fs = if same_rate { sample_rate } else { target_fs }
   let n = data.length()
@@ -170,7 +160,17 @@ pub fn power_cepstrogram(
       i -= 1
     }
   }
-  power_cepstrogram_from_preprocessed(data, fs~, pitch_floor~, time_step~)
+  power_cepstrogram_from_preprocessed(
+    data,
+    fs~,
+    pitch_floor~,
+    time_step~,
+    input_duration?=if same_rate {
+      None
+    } else {
+      Some(nx.to_double() / sample_rate)
+    },
+  )
 }
 
 ///|
@@ -231,17 +231,7 @@ fn quickselect(a : FixedArray[Double], n : Int32, k : Int32) -> Double {
 }
 
 ///|
-fn median_abs_buf(
-  vals : FixedArray[Double],
-  n : Int32,
-  scratch : FixedArray[Double],
-) -> Double {
-  if n == 0 {
-    return 0.0
-  }
-  for i in 0..<n {
-    scratch[i] = @math.abs(vals[i])
-  }
+fn median_in_place(scratch : FixedArray[Double], n : Int32) -> Double {
   let mid = n / 2
   let hi_val = quickselect(scratch, n, mid)
   if n % 2 == 1 {
@@ -258,215 +248,144 @@ fn median_abs_buf(
 }
 
 ///|
-fn fit_linear_precomputed(
-  xs : FixedArray[Double],
-  ys : FixedArray[Double],
-  n : Int32,
-  sx : Double,
-  ols_denom : Double,
-  robust : Bool,
-  res : FixedArray[Double],
-  scratch : FixedArray[Double],
-) -> (Double, Double)? {
-  if n < 2 {
-    return None
-  }
-  let mut sy = 0.0
-  let mut sxy = 0.0
-  for i in 0..<n {
-    let y = ys[i]
-    sy += y
-    sxy += xs[i] * y
-  }
-  let nf = n.to_double()
-  let mut a = 0.0
-  let mut b = 0.0
-  if @math.abs(ols_denom) <= 1.0e-30 {
-    a = sy / nf
-    b = 0.0
-  } else {
-    b = (nf * sxy - sx * sy) / ols_denom
-    a = (sy - b * sx) / nf
-  }
-  if !robust {
-    return Some((a, b))
-  }
-  for _ in 0..<5 {
-    for i in 0..<n {
-      res[i] = ys[i] - (a + b * xs[i])
-    }
-    let mad = median_abs_buf(res, n, scratch)
-    let scale = mad / 0.6745
-    if scale <= 1.0e-9 {
-      break
-    }
-    let inv_cutoff = 1.0 / (4.685 * scale)
-    let mut sw = 0.0
-    let mut swx = 0.0
-    let mut swy = 0.0
-    let mut swxx = 0.0
-    let mut swxy = 0.0
-    for i in 0..<n {
-      let u = @math.abs(res[i]) * inv_cutoff
-      if u < 1.0 {
-        let t = 1.0 - u * u
-        let w = t * t
-        let x = xs[i]
-        let y = ys[i]
-        let wx = w * x
-        sw += w
-        swx += wx
-        swy += w * y
-        swxx += wx * x
-        swxy += wx * y
-      }
-    }
-    let denom = sw * swxx - swx * swx
-    if sw <= 1.0e-12 || @math.abs(denom) <= 1.0e-30 {
-      break
-    }
-    b = (sw * swxy - swx * swy) / denom
-    a = (swy - b * swx) / sw
-  }
-  Some((a, b))
-}
-
-///|
-/// Subtraction-free O(N) boxcar mean over `[max(0, i - half), min(n - 1, i + half)]`
-/// for a 1D slice. Uses a direct loop for small half-widths (`half <= 16`, the
-/// common CPPS case) and van Herk / Gil-Werman block prefix+suffix sums for
-/// larger windows, avoiding the catastrophic cancellation of cumulative
-/// prefix-sum subtraction when values span many orders of magnitude.
-fn boxcar_smooth_1d(
+// Integrate the piecewise-linear interpolant over a symmetric window,
+// as in Sampled_getMean(interpolate=true). The time axis includes half
+// a sample of constant extrapolation. The quefrency domain ends exactly
+// at its first and last centres. All weights are nonnegative.
+fn smooth_line(
   line : FixedArray[Double],
   n : Int32,
-  half : Int32,
+  width : Double,
+  time_axis : Bool,
   pref : FixedArray[Double],
   suff : FixedArray[Double],
   dst : FixedArray[Double],
 ) -> Unit {
-  if half <= 16 {
+  if n < 2 || width < 2.0 {
     for i in 0..<n {
-      let lo = if i - half < 0 { 0 } else { i - half }
-      let hi = if i + half >= n { n - 1 } else { i + half }
-      let mut sum = 0.0
-      for k in lo..<=hi {
-        sum += line[k]
-      }
-      dst[i] = sum / (hi - lo + 1).to_double()
+      dst[i] = line[i]
     }
     return
   }
-  let w = 2 * half + 1
-  for i in 0..<n {
-    pref[i] = if i % w == 0 { line[i] } else { pref[i - 1] + line[i] }
-  }
-  let mut i = n - 1
-  while i >= 0 {
-    suff[i] = if i == n - 1 || (i + 1) % w == 0 {
-      line[i]
-    } else {
-      suff[i + 1] + line[i]
-    }
-    i -= 1
-  }
-  for idx in 0..<n {
-    let lo = if idx - half < 0 { 0 } else { idx - half }
-    let hi = if idx + half >= n { n - 1 } else { idx + half }
-    let sum = if lo / w == hi / w {
-      if lo % w == 0 {
-        pref[hi]
+  let h = @math.dmin(width * 0.5, n.to_double())
+  let r = @math.floor_int(h)
+  let frac = h - r.to_double()
+  let outer = 0.5 * frac * frac
+  let inner = 0.5 + frac - outer
+  let extra = if time_axis { 0.5 } else { 0.0 }
+  let end_weight = 0.5 + @math.dmin(extra, frac)
+  let w = 2 * r - 1
+  // van Herk/Gil-Werman prefix and suffix blocks for long interiors.
+  if r > 16 {
+    for i in 0..<n {
+      let value = if !time_axis && (i == 0 || i == n - 1) {
+        0.5 * line[i]
       } else {
-        suff[lo]
+        line[i]
+      }
+      pref[i] = if i % w == 0 { value } else { pref[i - 1] + value }
+    }
+    for j in 0..<n {
+      let i = n - 1 - j
+      let value = if !time_axis && (i == 0 || i == n - 1) {
+        0.5 * line[i]
+      } else {
+        line[i]
+      }
+      suff[i] = if j == 0 || (i + 1) % w == 0 {
+        value
+      } else {
+        suff[i + 1] + value
+      }
+    }
+  }
+  for i in 0..<n {
+    let left = i - r
+    let right = i + r
+    // The default 10- and 5-sample smoothers spend almost all their
+    // time in the interior. No per-tap bounds or endpoint weights here.
+    if r <= 16 && left > 0 && right < n - 1 {
+      let mut sum = 0.0
+      for k in (left + 1)..<right {
+        sum += line[k]
+      }
+      sum += inner * line[left] + outer * line[left - 1]
+      sum += inner * line[right] + outer * line[right + 1]
+      dst[i] = sum / width
+      continue
+    }
+    let lo = (left + 1).max(0)
+    let hi = (right - 1).min(n - 1)
+    let mut sum = 0.0
+    if r <= 16 {
+      for k in lo..<=hi {
+        let edge = !time_axis && (k == 0 || k == n - 1)
+        sum += if edge { 0.5 * line[k] } else { line[k] }
       }
     } else {
-      suff[lo] + pref[hi]
+      sum = if lo / w == hi / w {
+        if lo % w == 0 {
+          pref[hi]
+        } else {
+          suff[lo]
+        }
+      } else {
+        suff[lo] + pref[hi]
+      }
     }
-    dst[idx] = sum / (hi - lo + 1).to_double()
+    if left > 0 {
+      sum += inner * line[left] + outer * line[left - 1]
+    } else if left == 0 {
+      sum += end_weight * line[0]
+    }
+    if right < n - 1 {
+      sum += inner * line[right] + outer * line[right + 1]
+    } else if right == n - 1 {
+      sum += end_weight * line[n - 1]
+    }
+    let span = @math.dmin(h, i.to_double() + extra) +
+      @math.dmin(h, (n - 1 - i).to_double() + extra)
+    dst[i] = sum / span
   }
 }
 
 ///|
-/// Smooth a quefrency-major `PowerCepstrogram` grid along time
-/// (`time_half` frames) and quefrency (`q_half` bins) using subtraction-free
-/// boxcar averaging matching Praat's `PowerCepstrogram_smooth`.
+// Operate a row/column at a time. The caller owns this work grid, so
+// smoothing needs O(max(nt,nq)) scratch instead of two more full grids.
 fn smooth_cepstral_grid(
-  src : FixedArray[Double],
+  work : FixedArray[Double],
   nq : Int32,
   nt : Int32,
-  n_smooth_t : Int32,
-  n_smooth_q : Int32,
-) -> FixedArray[Double] {
-  let tmp : FixedArray[Double] = FixedArray::make(nq * nt, 0.0)
-  let half_t = n_smooth_t / 2
-  if half_t > 0 {
-    if half_t <= 16 {
-      for q in 0..<nq {
-        let row = q * nt
-        for t in 0..<nt {
-          let lo = if t - half_t < 0 { 0 } else { t - half_t }
-          let hi = if t + half_t >= nt { nt - 1 } else { t + half_t }
-          let mut sum = 0.0
-          for k in lo..<=hi {
-            sum += src[row + k]
-          }
-          tmp[row + t] = sum / (hi - lo + 1).to_double()
-        }
+  time_width : Double,
+  q_width : Double,
+) -> Unit {
+  let size = nt.max(nq)
+  let line = FixedArray::make(size, 0.0)
+  let pref = FixedArray::make(size, 0.0)
+  let suff = FixedArray::make(size, 0.0)
+  let dst = FixedArray::make(size, 0.0)
+  if time_width >= 2.0 {
+    for q in 0..<nq {
+      for t in 0..<nt {
+        line[t] = work[q * nt + t]
       }
-    } else {
-      let line : FixedArray[Double] = FixedArray::make(nt, 0.0)
-      let pref : FixedArray[Double] = FixedArray::make(nt, 0.0)
-      let suff : FixedArray[Double] = FixedArray::make(nt, 0.0)
-      let dst : FixedArray[Double] = FixedArray::make(nt, 0.0)
-      for q in 0..<nq {
-        let row = q * nt
-        for t in 0..<nt {
-          line[t] = src[row + t]
-        }
-        boxcar_smooth_1d(line, nt, half_t, pref, suff, dst)
-        for t in 0..<nt {
-          tmp[row + t] = dst[t]
-        }
+      smooth_line(line, nt, time_width, true, pref, suff, dst)
+      for t in 0..<nt {
+        work[q * nt + t] = dst[t]
       }
     }
-  } else {
-    for i in 0..<(nq * nt) {
-      tmp[i] = src[i]
+  }
+  if q_width >= 2.0 {
+    for t in 0..<nt {
+      for q in 0..<nq {
+        line[q] = work[q * nt + t]
+      }
+      smooth_line(line, nq, q_width, false, pref, suff, dst)
+      for q in 0..<nq {
+        work[q * nt + t] = dst[q]
+      }
     }
   }
-  let half_q = n_smooth_q / 2
-  if half_q <= 0 {
-    return tmp
-  }
-  let out : FixedArray[Double] = FixedArray::make(nq * nt, 0.0)
-  let col : FixedArray[Double] = FixedArray::make(nq, 0.0)
-  let pref_q : FixedArray[Double] = FixedArray::make(
-    if half_q > 16 {
-      nq
-    } else {
-      0
-    },
-    0.0,
-  )
-  let suff_q : FixedArray[Double] = FixedArray::make(
-    if half_q > 16 {
-      nq
-    } else {
-      0
-    },
-    0.0,
-  )
-  let dst_q : FixedArray[Double] = FixedArray::make(nq, 0.0)
-  for t in 0..<nt {
-    for q in 0..<nq {
-      col[q] = tmp[q * nt + t]
-    }
-    boxcar_smooth_1d(col, nq, half_q, pref_q, suff_q, dst_q)
-    for q in 0..<nq {
-      out[q * nt + t] = dst_q[q]
-    }
-  }
-  out
 }
 
 ///|
@@ -475,16 +394,17 @@ fn smooth_cepstral_grid(
 pub fn cpps(
   cepstrogram : @types.PowerCepstrogram,
   subtract_tilt_before_smoothing~ : Bool = true,
-  time_averaging_window~ : Double = 0.01,
-  quefrency_averaging_window~ : Double = 0.001,
+  time_averaging_window~ : Double = 0.02,
+  quefrency_averaging_window~ : Double = 0.0005,
   peak_search_pitch_floor~ : Double = 60.0,
   peak_search_pitch_ceiling~ : Double = 330.0,
   tolerance~ : Double = 0.05,
   interpolation~ : String = "parabolic",
   tilt_line_quefrency_min~ : Double = 0.001,
-  tilt_line_quefrency_max~ : Double = 0.0,
-  line_type~ : String = "straight",
-  fit_method~ : String = "robust",
+  tilt_line_quefrency_max~ : Double = 0.05,
+  line_type~ : String = "exponential_decay",
+  fit_method~ : String = "robust_slow",
+  frame_range? : (Double, Double),
 ) -> Double? {
   ignore(tolerance)
   let nt = cepstrogram.number_of_time_frames
@@ -505,27 +425,24 @@ pub fn cpps(
     q_end
   }
   let exp_decay = line_type == "exponential_decay"
-  let robust = fit_method != "least_squares"
   // Precompute per-quefrency x values and fit indices once for all frames.
   let q_x_all : FixedArray[Double] = FixedArray::make(nq, 0.0)
-  let q_valid_exp : FixedArray[Bool] = FixedArray::make(nq, false)
   let fit_idx_arr : Array[Int32] = []
   for q in 0..<nq {
     let qv = cepstrogram.q1 + q.to_double() * cepstrogram.dq
-    if exp_decay {
-      if qv > 0.0 {
-        q_x_all[q] = @math.ln(qv)
-        q_valid_exp[q] = true
-      }
+    q_x_all[q] = if exp_decay {
+      @math.ln(if qv > 0.0 { qv } else { 0.5 * cepstrogram.dq })
     } else {
-      q_x_all[q] = qv
-      q_valid_exp[q] = true
+      qv
     }
     if qv >= fit_q_min && qv <= fit_q_max && (!exp_decay || qv > 0.0) {
       fit_idx_arr.push(q)
     }
   }
   let n_fit = fit_idx_arr.length()
+  if n_fit < 3 {
+    return None
+  }
   let fit_indices : FixedArray[Int32] = FixedArray::make(n_fit, 0)
   let fit_xs : FixedArray[Double] = FixedArray::make(n_fit, 0.0)
   let mut fit_sx = 0.0
@@ -540,51 +457,51 @@ pub fn cpps(
   }
   let ols_denom = n_fit.to_double() * fit_sxx - fit_sx * fit_sx
   let fit_ys : FixedArray[Double] = FixedArray::make(n_fit, 0.0)
-  let fit_res : FixedArray[Double] = FixedArray::make(n_fit, 0.0)
-  let fit_scratch : FixedArray[Double] = FixedArray::make(n_fit, 0.0)
-  let work : FixedArray[Double] = FixedArray::make(nq * nt, 0.0)
-  for i in 0..<(nq * nt) {
-    work[i] = cepstrogram.power[i]
-  }
-  let col_db : FixedArray[Double] = FixedArray::make(nq, 0.0)
+  let plan = TrendPlan::new(fit_xs, fit_sx, ols_denom, fit_method)
+  let work = FixedArray::make(nq * nt, 0.0)
+  let col_db = FixedArray::make(nq, 0.0)
   let db_scale = 10.0 / @math.LN10
   let inv_db_scale = @math.LN10 / 10.0
   if subtract_tilt_before_smoothing {
     for t in 0..<nt {
+      // The caller may supply a long overlap for other analyzers. Only
+      // fit columns that can contribute to a retained smoothing window.
+      if frame_range is Some((start, end)) {
+        let time = cepstrogram.t1 + t.to_double() * cepstrogram.dt
+        let margin = 0.5 * @math.dmax(0.0, time_averaging_window) +
+          cepstrogram.dt
+        if time < start - margin - 1.0e-9 || time > end + margin {
+          continue
+        }
+      }
       for q in 0..<nq {
-        let p = work[q * nt + t]
-        col_db[q] = db_scale * @math.ln(if p > 1.0e-30 { p } else { 1.0e-30 })
+        col_db[q] = db_scale * @math.ln(cepstrogram.power[q * nt + t] + 1.0e-30)
       }
       for i in 0..<n_fit {
         fit_ys[i] = col_db[fit_indices[i]]
       }
-      if fit_linear_precomputed(
-          fit_xs, fit_ys, n_fit, fit_sx, ols_denom, robust, fit_res, fit_scratch,
-        )
-        is Some((a, b)) {
-        for q in 0..<nq {
-          let trend = if exp_decay && !q_valid_exp[q] {
-            a
-          } else {
-            a + b * q_x_all[q]
-          }
-          let detrended_db = col_db[q] - trend
-          work[q * nt + t] = @math.exp(detrended_db * inv_db_scale)
+      let (a, b) = plan.fit(fit_ys)
+      for q in 0..<nq {
+        let diff = col_db[q] - (a + b * q_x_all[q])
+        work[q * nt + t] = if diff <= 0.0 {
+          1.0
+        } else {
+          @math.exp(diff * inv_db_scale)
         }
       }
     }
-  }
-  let n_smooth_t = if time_averaging_window > 0.0 {
-    @math.round_int(time_averaging_window / cepstrogram.dt)
   } else {
-    0
+    for i in 0..<(nq * nt) {
+      work[i] = cepstrogram.power[i]
+    }
   }
-  let n_smooth_q = if quefrency_averaging_window > 0.0 {
-    @math.round_int(quefrency_averaging_window / cepstrogram.dq)
-  } else {
-    0
-  }
-  let smoothed = smooth_cepstral_grid(work, nq, nt, n_smooth_t, n_smooth_q)
+  smooth_cepstral_grid(
+    work,
+    nq,
+    nt,
+    time_averaging_window / cepstrogram.dt,
+    quefrency_averaging_window / cepstrogram.dq,
+  )
   let q_search_min = 1.0 / peak_search_pitch_ceiling
   let q_search_max = 1.0 / peak_search_pitch_floor
   let mut i_lo = @math.ceil_int(
@@ -606,46 +523,40 @@ pub fn cpps(
   let mut cpp_sum = 0.0
   let mut cpp_count = 0
   for t in 0..<nt {
+    if frame_range is Some((start, end)) {
+      let time = cepstrogram.t1 + t.to_double() * cepstrogram.dt
+      if time < start - 1.0e-9 || time >= end - 1.0e-9 {
+        continue
+      }
+    }
     for q in 0..<nq {
-      let p = smoothed[q * nt + t]
-      col_db[q] = db_scale * @math.ln(if p > 1.0e-30 { p } else { 1.0e-30 })
+      col_db[q] = db_scale * @math.ln(work[q * nt + t] + 1.0e-30)
     }
     for i in 0..<n_fit {
       fit_ys[i] = col_db[fit_indices[i]]
     }
-    guard fit_linear_precomputed(
-        fit_xs, fit_ys, n_fit, fit_sx, ols_denom, robust, fit_res, fit_scratch,
-      )
-      is Some((a, b)) else {
-      continue
-    }
-    let mut i_best = i_lo
-    let mut v_best = col_db[i_lo]
-    for q in (i_lo + 1)..<=i_hi {
-      if col_db[q] > v_best {
-        v_best = col_db[q]
-        i_best = q
+    let (a, b) = plan.fit(fit_ys)
+    // Compare interpolated heights, including peaks at either search edge.
+    let mut q_peak = cepstrogram.q1 + i_lo.to_double() * cepstrogram.dq
+    let mut db_peak = col_db[i_lo]
+    for i in i_lo..<=i_hi {
+      let mut y = col_db[i]
+      let mut delta = 0.0
+      if use_parabolic && y > col_db[i - 1] && y >= col_db[i + 1] {
+        let dr = 0.5 * (col_db[i + 1] - col_db[i - 1])
+        let d2 = y - col_db[i - 1] + (y - col_db[i + 1])
+        delta = dr / d2
+        y += 0.5 * dr * delta
       }
-    }
-    let mut q_peak = cepstrogram.q1 + i_best.to_double() * cepstrogram.dq
-    let mut db_peak = v_best
-    if use_parabolic && i_best > 0 && i_best < nq - 1 {
-      let ym = col_db[i_best - 1]
-      let y0 = col_db[i_best]
-      let yp = col_db[i_best + 1]
-      if ym <= y0 && yp <= y0 {
-        let d2 = ym - 2.0 * y0 + yp
-        if d2 < 0.0 {
-          let mut delta = 0.5 * (ym - yp) / d2
-          if delta < -0.5 {
-            delta = -0.5
-          } else if delta > 0.5 {
-            delta = 0.5
-          }
-          q_peak = cepstrogram.q1 +
-            (i_best.to_double() + delta) * cepstrogram.dq
-          db_peak = y0 - 0.25 * (ym - yp) * delta
-        }
+      if y > db_peak {
+        q_peak = @math.dmin(
+          q_search_max,
+          @math.dmax(
+            q_search_min,
+            cepstrogram.q1 + (i.to_double() + delta) * cepstrogram.dq,
+          ),
+        )
+        db_peak = y
       }
     }
     let x_peak = if exp_decay && q_peak > 0.0 {

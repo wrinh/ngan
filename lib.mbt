@@ -44,6 +44,7 @@ pub using @types {
   type ShimmerMetrics,
   type VoiceBreaks,
   type VoiceReport,
+  type VoiceTotals,
   type PowerCepstrogram,
   type FilterBankMatrix,
   type MfccFrame,

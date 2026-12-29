@@ -11,11 +11,29 @@ fn period_ratio_ok(p1 : Double, p2 : Double, max_factor : Double) -> Bool {
 }
 
 ///|
+fn core_contains(totals : @types.VoiceTotals?, time : Double) -> Bool {
+  match totals {
+    None => true
+    Some(s) => time >= s.start - 1.0e-9 && time < s.end - 1.0e-9
+  }
+}
+
+///|
+fn stat_mean(stat : (Double, Int32)) -> Double? {
+  if stat.1 > 0 {
+    Some(stat.0 / stat.1.to_double())
+  } else {
+    None
+  }
+}
+
+///|
 /// Compute all five standard Praat jitter measures (`local`, `local,
 /// absolute`, `rap`, `ppq5`, `ddp`) from a `PointProcess` within
 /// `[tmin, tmax]` (or over the whole domain when `tmax <= tmin`).
 pub fn jitter(
   pp : @types.PointProcess,
+  totals? : @types.VoiceTotals,
   tmin~ : Double = 0.0,
   tmax~ : Double = 0.0,
   shortest_period~ : Double = 0.0001,
@@ -28,19 +46,6 @@ pub fn jitter(
     rap: None,
     ppq5: None,
     ddp: None,
-  }
-  guard pp.mean_period(
-      tmin~,
-      tmax~,
-      shortest_period~,
-      longest_period~,
-      max_period_factor~,
-    )
-    is Some(mean_p) else {
-    return empty
-  }
-  if mean_p <= 0.0 {
-    return empty
   }
   let use_all = tmax <= tmin
   let sel : Array[Double] = []
@@ -67,11 +72,24 @@ pub fn jitter(
       p_valid[k + 1] &&
       period_ratio_ok(periods[k], periods[k + 1], max_period_factor)
   }
+  let mut sum_p = 0.0
+  let mut count_p = 0
+  for k in 0..<m {
+    if ((k > 0 && pair_ok[k - 1]) || (k + 1 < m && pair_ok[k])) &&
+      core_contains(totals, sel[k]) {
+      sum_p += periods[k]
+      count_p += 1
+    }
+  }
+  if totals is Some(s) {
+    s.period = (sum_p, count_p)
+  }
+  let mean_p = if count_p > 0 { sum_p / count_p.to_double() } else { 0.0 }
   // Local jitter (2-point).
   let mut sum_local = 0.0
   let mut cnt_local = 0
   for k in 0..<(m - 1) {
-    if pair_ok[k] {
+    if pair_ok[k] && core_contains(totals, sel[k + 1]) {
       sum_local += @math.abs(periods[k + 1] - periods[k])
       cnt_local += 1
     }
@@ -81,23 +99,24 @@ pub fn jitter(
   } else {
     None
   }
-  let local_rel = match local_abs {
-    Some(v) => Some(v / mean_p)
-    None => None
+  let local_rel = if mean_p > 0.0 {
+    local_abs.map(v => v / mean_p)
+  } else {
+    None
   }
   // RAP (3-point) and DDP (= 3 * RAP).
   let mut sum_rap = 0.0
   let mut cnt_rap = 0
   if m >= 3 {
     for k in 0..<(m - 2) {
-      if pair_ok[k] && pair_ok[k + 1] {
+      if pair_ok[k] && pair_ok[k + 1] && core_contains(totals, sel[k + 1]) {
         let avg3 = (periods[k] + periods[k + 1] + periods[k + 2]) / 3.0
         sum_rap += @math.abs(periods[k + 1] - avg3)
         cnt_rap += 1
       }
     }
   }
-  let rap = if cnt_rap > 0 {
+  let rap = if cnt_rap > 0 && mean_p > 0.0 {
     Some(sum_rap / (cnt_rap.to_double() * mean_p))
   } else {
     None
@@ -111,7 +130,11 @@ pub fn jitter(
   let mut cnt_ppq5 = 0
   if m >= 5 {
     for k in 0..<(m - 4) {
-      if pair_ok[k] && pair_ok[k + 1] && pair_ok[k + 2] && pair_ok[k + 3] {
+      if pair_ok[k] &&
+        pair_ok[k + 1] &&
+        pair_ok[k + 2] &&
+        pair_ok[k + 3] &&
+        core_contains(totals, sel[k + 2]) {
         let avg5 = (
             periods[k] +
             periods[k + 1] +
@@ -125,7 +148,12 @@ pub fn jitter(
       }
     }
   }
-  let ppq5 = if cnt_ppq5 > 0 {
+  if totals is Some(s) {
+    s.jitter = (sum_local, cnt_local)
+    s.rap = (sum_rap, cnt_rap)
+    s.ppq5 = (sum_ppq5, cnt_ppq5)
+  }
+  let ppq5 = if cnt_ppq5 > 0 && mean_p > 0.0 {
     Some(sum_ppq5 / (cnt_ppq5.to_double() * mean_p))
   } else {
     None
@@ -134,86 +162,39 @@ pub fn jitter(
 }
 
 ///|
-/// Peak-to-peak amplitude of `samples` on `[t_a, t_b]` with 3-point
-/// parabolic refinement of both maximum and minimum.
-fn peak_to_peak_amplitude(
+// Praat PointProcess_Sound_to_AmplitudeTier_period. Weight both the
+// waveform and its normalization by the squared, asymmetric Hann window.
+fn pulse_rms(
   samples : FixedArray[Double],
-  sample_rate : Double,
-  t_a : Double,
-  t_b : Double,
+  fs : Double,
+  t : Double,
+  left : Double,
+  right : Double,
 ) -> Double {
-  let nx = samples.length()
-  if nx == 0 || sample_rate <= 0.0 || t_b <= t_a {
+  let lo = @math.ceil_int((t - left) * fs - 0.5).max(0)
+  let hi = @math.floor_int((t + right) * fs - 0.5).min(samples.length() - 1)
+  if hi - lo < 2 {
     return 0.0
   }
-  let mut i_lo = @math.floor_int(t_a * sample_rate - 0.5)
-  let mut i_hi = @math.ceil_int(t_b * sample_rate - 0.5)
-  if i_lo < 0 {
-    i_lo = 0
+  let mut power = 0.0
+  let mut weight = 0.0
+  for i in lo..<=hi {
+    let delta = (i.to_double() + 0.5) / fs - t
+    let scale = if delta < 0.0 { left } else { right }
+    let w = 0.5 + 0.5 * @math.cos(@math.PI * delta / scale)
+    let v = samples[i] * w
+    power += v * v
+    weight += w * w
   }
-  if i_hi >= nx {
-    i_hi = nx - 1
+  if weight > 0.0 {
+    (power / weight).sqrt()
+  } else {
+    0.0
   }
-  if i_hi <= i_lo {
-    return 0.0
-  }
-  let mut best_hi = i_lo
-  let mut best_lo = i_lo
-  let mut y_max = samples[i_lo]
-  let mut y_min = samples[i_lo]
-  for i in (i_lo + 1)..<=i_hi {
-    let v = samples[i]
-    if v > y_max {
-      y_max = v
-      best_hi = i
-    }
-    if v < y_min {
-      y_min = v
-      best_lo = i
-    }
-  }
-  if best_hi > 0 && best_hi < nx - 1 {
-    let ym = samples[best_hi - 1]
-    let y0 = samples[best_hi]
-    let yp = samples[best_hi + 1]
-    if ym <= y0 && yp <= y0 {
-      let d2 = ym - 2.0 * y0 + yp
-      if d2 < 0.0 {
-        let mut delta = 0.5 * (ym - yp) / d2
-        if delta < -0.5 {
-          delta = -0.5
-        } else if delta > 0.5 {
-          delta = 0.5
-        }
-        y_max = y0 - 0.25 * (ym - yp) * delta
-      }
-    }
-  }
-  if best_lo > 0 && best_lo < nx - 1 {
-    let ym = samples[best_lo - 1]
-    let y0 = samples[best_lo]
-    let yp = samples[best_lo + 1]
-    if ym >= y0 && yp >= y0 {
-      let d2 = ym - 2.0 * y0 + yp
-      if d2 > 0.0 {
-        let mut delta = 0.5 * (ym - yp) / d2
-        if delta < -0.5 {
-          delta = -0.5
-        } else if delta > 0.5 {
-          delta = 0.5
-        }
-        y_min = y0 - 0.25 * (ym - yp) * delta
-      }
-    }
-  }
-  y_max - y_min
 }
 
 ///|
-/// Compute all six standard Praat shimmer measures (`local`, `local,
-/// dB`, `apq3`, `apq5`, `apq11`, `dda`) from `samples` and a
-/// `PointProcess` within `[tmin, tmax]` (or over the whole domain when
-/// `tmax <= tmin`).
+/// Praat shimmer measures from valid, pulse-centred Hann RMS amplitudes.
 pub fn shimmer(
   samples : FixedArray[Double],
   sample_rate~ : Double,
@@ -224,133 +205,125 @@ pub fn shimmer(
   longest_period~ : Double = 0.02,
   max_period_factor~ : Double = 1.3,
   max_amplitude_factor~ : Double = 1.6,
+  totals? : @types.VoiceTotals,
 ) -> @types.ShimmerMetrics {
-  let empty : @types.ShimmerMetrics = {
-    local_rel: None,
-    local_db: None,
-    apq3: None,
-    apq5: None,
-    apq11: None,
-    dda: None,
-  }
-  if samples.length() == 0 || sample_rate <= 0.0 {
-    return empty
-  }
-  let use_all = tmax <= tmin
-  let sel : Array[Double] = []
-  for i in 0..<pp.points.length() {
-    let t = pp.points[i]
-    if use_all || (t >= tmin && t <= tmax) {
-      sel.push(t)
-    }
-  }
-  if sel.length() < 3 {
-    return empty
-  }
-  let m = sel.length() - 1
-  let periods : FixedArray[Double] = FixedArray::make(m, 0.0)
-  let amps : FixedArray[Double] = FixedArray::make(m, 0.0)
-  let valid : FixedArray[Bool] = FixedArray::make(m, false)
-  for k in 0..<m {
-    let p = sel[k + 1] - sel[k]
-    periods[k] = p
-    if p >= shortest_period && p <= longest_period {
-      let a = peak_to_peak_amplitude(samples, sample_rate, sel[k], sel[k + 1])
-      amps[k] = a
-      valid[k] = a > 0.0
-    }
-  }
-  let pair_ok : FixedArray[Bool] = FixedArray::make(m - 1, false)
-  for k in 0..<(m - 1) {
-    pair_ok[k] = valid[k] &&
-      valid[k + 1] &&
-      period_ratio_ok(periods[k], periods[k + 1], max_period_factor) &&
-      period_ratio_ok(amps[k], amps[k + 1], max_amplitude_factor)
-  }
-  // Shimmer (local) and Shimmer (local, dB).
-  let mut sum_diff = 0.0
-  let mut sum_amp = 0.0
-  let mut sum_db = 0.0
-  let mut cnt_local = 0
-  for k in 0..<(m - 1) {
-    if pair_ok[k] {
-      sum_diff += @math.abs(amps[k + 1] - amps[k])
-      sum_amp += 0.5 * (amps[k] + amps[k + 1])
-      sum_db += @math.abs(20.0 * @math.log10(amps[k + 1] / amps[k]))
-      cnt_local += 1
-    }
-  }
-  let local_rel = if cnt_local > 0 && sum_amp > 0.0 {
-    Some(sum_diff / sum_amp)
-  } else {
-    None
-  }
-  let local_db = if cnt_local > 0 {
-    Some(sum_db / cnt_local.to_double())
-  } else {
-    None
-  }
-  // APQ3 and DDA (= 3 * APQ3).
-  let mut sum_apq3 = 0.0
-  let mut amp_apq3 = 0.0
-  if m >= 3 {
-    for k in 0..<(m - 2) {
-      if pair_ok[k] && pair_ok[k + 1] {
-        let avg3 = (amps[k] + amps[k + 1] + amps[k + 2]) / 3.0
-        sum_apq3 += @math.abs(amps[k + 1] - avg3)
-        amp_apq3 += amps[k + 1]
+  let pts = pp.points
+  let times = FixedArray::make(pts.length(), 0.0)
+  let amps = FixedArray::make(pts.length(), 0.0)
+  let mut n = 0
+  let unlimited = shortest_period == longest_period
+  if sample_rate > 0.0 && samples.length() > 0 {
+    for i in 1..<(pts.length() - 1) {
+      if tmax > tmin && (pts[i - 1] < tmin || pts[i + 1] > tmax) {
+        continue
+      }
+      let l = pts[i] - pts[i - 1]
+      let r = pts[i + 1] - pts[i]
+      if l <= 0.0 ||
+        r <= 0.0 ||
+        (
+          !unlimited &&
+          (
+            l < shortest_period ||
+            l > longest_period ||
+            r < shortest_period ||
+            r > longest_period ||
+            !period_ratio_ok(l, r, max_period_factor)
+          )
+        ) {
+        continue
+      }
+      let amp = pulse_rms(samples, sample_rate, pts[i], 0.2 * l, 0.2 * r)
+      if amp > 0.0 {
+        times[n] = pts[i]
+        amps[n] = amp
+        n += 1
       }
     }
   }
-  let apq3 = if amp_apq3 > 0.0 { Some(sum_apq3 / amp_apq3) } else { None }
-  let dda = match apq3 {
-    Some(a) => Some(3.0 * a)
-    None => None
-  }
-  // APQ5.
-  let mut sum_apq5 = 0.0
-  let mut amp_apq5 = 0.0
-  if m >= 5 {
-    for k in 0..<(m - 4) {
-      if pair_ok[k] && pair_ok[k + 1] && pair_ok[k + 2] && pair_ok[k + 3] {
-        let avg5 = (
-            amps[k] + amps[k + 1] + amps[k + 2] + amps[k + 3] + amps[k + 4]
-          ) /
-          5.0
-        sum_apq5 += @math.abs(amps[k + 2] - avg5)
-        amp_apq5 += amps[k + 2]
+  // Every quotient uses the mean of all but the last tier point. Only
+  // its numerator filters by the ratios in each contiguous neighbourhood.
+  let mut sum = 0.0
+  let mut count = 0
+  let mut diff = 0.0
+  let mut db = 0.0
+  let mut pairs = 0
+  let mut run = 1
+  let sums = FixedArray::make(3, 0.0)
+  let counts = FixedArray::make(3, 0)
+  let widths : FixedArray[Int32] = [3, 5, 11]
+  for i in 1..<n {
+    let gap = times[i] - times[i - 1]
+    let a = amps[i - 1]
+    let b = amps[i]
+    let core = core_contains(totals, times[i - 1])
+    if core {
+      sum += a
+      count += 1
+    }
+    if (!unlimited && (gap < shortest_period || gap > longest_period)) ||
+      !period_ratio_ok(a, b, max_amplitude_factor) {
+      run = 1
+      continue
+    }
+    run += 1
+    if core {
+      diff += @math.abs(b - a)
+      db += @math.abs(20.0 * @math.log10(a / b))
+      pairs += 1
+    }
+    for k in 0..<3 {
+      let w = widths[k]
+      if run < w {
+        break
       }
+      let center = i - w / 2
+      if !core_contains(totals, times[center]) {
+        continue
+      }
+      let mut total = 0.0
+      for j in (i + 1 - w)..<=i {
+        total += amps[j]
+      }
+      sums[k] += @math.abs(amps[center] - total / w.to_double())
+      counts[k] += 1
     }
   }
-  let apq5 = if amp_apq5 > 0.0 { Some(sum_apq5 / amp_apq5) } else { None }
-  // APQ11.
-  let mut sum_apq11 = 0.0
-  let mut amp_apq11 = 0.0
-  if m >= 11 {
-    for k in 0..<(m - 10) {
-      let mut all_ok = true
-      for j in 0..<10 {
-        if !pair_ok[k + j] {
-          all_ok = false
-          break
-        }
-      }
-      if all_ok {
-        let mut s = 0.0
-        for j in 0..<11 {
-          s += amps[k + j]
-        }
-        sum_apq11 += @math.abs(amps[k + 5] - s / 11.0)
-        amp_apq11 += amps[k + 5]
-      }
+  if totals is Some(s) {
+    s.amplitude = (sum, count)
+    // A long pause may hide the next amplitude from this slice. The
+    // merger can restore this point when a later tier is nonempty.
+    s.trailing = if n > 0 && core_contains(totals, times[n - 1]) {
+      amps[n - 1]
+    } else {
+      0.0
+    }
+    s.shimmer = (diff, pairs)
+    s.db = (db, pairs)
+    s.apq3 = (sums[0], counts[0])
+    s.apq5 = (sums[1], counts[1])
+    s.apq11 = (sums[2], counts[2])
+  }
+  fn relative(v : Double, c : Int32) -> Double? {
+    if c > 0 && sum > 0.0 {
+      Some(v / c.to_double() / (sum / count.to_double()))
+    } else {
+      None
     }
   }
-  let apq11 = if amp_apq11 > 0.0 { Some(sum_apq11 / amp_apq11) } else { None }
-  { local_rel, local_db, apq3, apq5, apq11, dda, }
+  let apq3 = relative(sums[0], counts[0])
+  {
+    local_rel: relative(diff, pairs),
+    local_db: stat_mean((db, pairs)),
+    apq3,
+    apq5: relative(sums[1], counts[1]),
+    apq11: relative(sums[2], counts[2]),
+    dda: apq3.map(a => 3.0 * a),
+  }
 }
 
 ///|
-/// Compute Praat Voice Report voicing continuity and voice break metrics:
+/// Voice breaks and unvoiced frames.
 /// - `fraction_locally_unvoiced`: proportion of pitch frames that are unvoiced
 /// - `number_of_voice_breaks`: count of inter-pulse gaps exceeding `max_period_factor / pitch_floor`
 /// - `degree_of_voice_breaks`: fraction of `[tmin, tmax]` outside contiguous voiced pulse runs.
@@ -461,6 +434,7 @@ pub fn voice_report(
   pitch? : @types.PitchTier,
   harmonicity? : @types.HarmonicityTier,
   pulses? : @types.PointProcess,
+  totals? : @types.VoiceTotals,
 ) -> @types.VoiceReport {
   let pt = match pitch {
     Some(p) => p
@@ -474,6 +448,33 @@ pub fn voice_report(
   let pp = match pulses {
     Some(p) => p
     None => sound_and_pitch_to_point_process_cc(samples, sample_rate~, pitch=pt)
+  }
+  let hnr = match harmonicity {
+    Some(h) => h
+    None => harmonicity_ac(samples, sample_rate~, min_pitch=pitch_floor)
+  }
+  if totals is Some(s) {
+    let mut fsum = 0.0
+    let mut voiced = 0
+    let mut hsum = 0.0
+    let mut valid = 0
+    for fr in pt.frames {
+      if core_contains(totals, fr.time) {
+        s.frames += 1
+        if fr.frequency is Some(f) {
+          fsum += f
+          voiced += 1
+        }
+      }
+    }
+    for i, v in hnr.values {
+      if core_contains(totals, hnr.t1 + i.to_double() * hnr.dt) && v is Some(h) {
+        hsum += h
+        valid += 1
+      }
+    }
+    s.pitch = (fsum, voiced)
+    s.hnr = (hsum, valid)
   }
   let vb = voice_breaks(
     pt,
@@ -491,6 +492,7 @@ pub fn voice_report(
   let longest_period = if pitch_floor > 0.0 { 1.25 / pitch_floor } else { 0.02 }
   let jit = jitter(
     pp,
+    totals?,
     tmin~,
     tmax~,
     shortest_period~,
@@ -499,6 +501,7 @@ pub fn voice_report(
   )
   let shim = shimmer(
     samples,
+    totals?,
     sample_rate~,
     pp~,
     tmin~,
@@ -508,10 +511,6 @@ pub fn voice_report(
     max_period_factor~,
     max_amplitude_factor~,
   )
-  let hnr = match harmonicity {
-    Some(h) => h
-    None => harmonicity_ac(samples, sample_rate~, min_pitch=pitch_floor)
-  }
   {
     pulses: pp.points,
     mean_pitch_hz: pt.mean(),

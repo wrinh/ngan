@@ -25,7 +25,7 @@
 | `@ngan.track_formants` | `Formant: Track...` | Viterbi dynamic-programming formant trajectory tracker |
 | `@ngan.spectrogram` | `To Spectrogram...` | Gaussian-windowed FFT power spectrogram (Pa²/Hz) |
 | `@ngan.mel_spectrogram` / `bark_spectrogram` | `To MelSpectrogram...` / `To BarkSpectrogram...` | Mel triangular & Bark Sekey–Hanson auditory filterbanks (dB SPL) |
-| `@ngan.mfcc` / `mel_spectrogram_to_mfcc` | `To MFCC...` | Orthonormal DCT-II over Mel filterbank energies |
+| `@ngan.mfcc` / `mel_spectrogram_to_mfcc` | `To MFCC...` | Praat's unnormalized DCT-II over Mel filterbank energies |
 | `@ngan.power_cepstrogram` / `cpps` | `To PowerCepstrogram...` / `Get CPPS...` | Squared real cepstrum + 2D smoothing + robust/OLS tilt regression CPPS (dB) |
 | `@ngan.ltas` / `spectrogram_to_ltas` | `To Ltas...` | Long-Term Average Spectrum (dB/Hz), band means & slope |
 | `@ngan.center_of_gravity` / `spectral_tilt` | `Get centre of gravity...` | Spectral centroid, spectral slope, H1–H2, Iseli et al. H1\*–H2\*, H1–A1..A3 |
@@ -33,7 +33,7 @@
 | `@ngan.parse_textgrid` / `analyze_textgrid_segments` | `.TextGrid` + interval queries | Long/Short/Chronological TextGrid parser + F0, F1–F3, intensity & 20%–50%–80% segment summaries |
 | `@ngan.to_manipulation` / `resynthesize_psola` | `To Manipulation` / OLA resynthesis | TD-PSOLA pitch contour & duration-tier manipulation |
 
-Behavior is ported line-by-line from the Praat sources (`fon/Sound_to_Intensity.cpp`, `fon/Sound_to_Pitch.cpp`, `fon/Pitch.cpp`, `fon/Sound_to_Formant.cpp`, `fon/Sound_and_Spectrogram.cpp`, `dwtools/Cepstrum.cpp`, `dwtools/MFCC.cpp`, `dwsys/NUM2.cpp`): identical windows, identical normalizations, identical frame layouts, and identical decision rules — see [*Praat parity notes*](#praat-parity-notes) below.
+The analysis routines are derived from Praat. See the [Praat parity notes](#praat-parity-notes) for numerical conventions, reference tests and remaining differences.
 
 ## Quick start (MoonBit)
 
@@ -280,9 +280,10 @@ Where the original engine specification and the Praat sources disagree, ngan fol
 - **Formant poles**: only the 50 Hz DC/Nyquist safety margins are applied; poles outside the unit circle are reflected back in (Praat's `Roots_fixIntoUnitCircle`).
 - **Frames**: analyzers use Praat's `Sampled_shortTermAnalysis` — `floor((duration - window) / dt) + 1` frames fitted symmetrically, first frame at `mid - 0.5 * n * dt + 0.5 * dt`.
 - **Spectrogram** (`To Spectrogram...`): Gaussian window spanning `2 * window_length` with Praat's exact `(exp(-48 p^2) - exp(-12)) / (1 - exp(-12))` shape, 8x oversampling limits, frequency steps snapped to whole FFT bins, band power `sum |X_k|^2 / sum w^2 / bin_width` in Pa²/Hz, and first band centred at `0.5 * (df - fft_bin_width)`.
-- **PowerCepstrogram & CPPS**: resamples to `2 * min(maximum_frequency, fs / 2)`, applies pre-emphasis, computes the squared real cepstrum of the log power spectrum via FFT/IFFT, optionally subtracts tilt before 2D boxcar smoothing, fits straight or exponential-decay baseline via OLS or Tukey biweight robust regression, and refines the cepstral peak parabolically.
-- **Mel / Bark Spectrograms & MFCC**: Mel triangular filterbank on `550 * ln(1 + f / 550)`, Bark Sekey & Hanson (1984) filterbank on `7 * ln(f/650 + sqrt(1 + (f/650)^2))`, and orthonormal DCT-II coefficients.
-- **Resampling**: Praat zeroes the spectrum above the target Nyquist and interpolates with a 50-tap sinc; ngan uses a transposed polyphase Kaiser-10 (`beta = 10.0`, `rolloff = 0.94`, `32` zero crossings; `beta = 12.0` / `rolloff = 1.0` optional) band-limited sinc resampler, never linear interpolation.
+- **PowerCepstrogram and CPPS** use a sample rate of twice the requested maximum frequency. The Praat 7 defaults subtract an exponential-decay trend before smoothing over 20 ms in time and 0.5 ms in quefrency. The trend is fitted again after smoothing. Select `robust_slow` (Theil–Sen, default), `robust` (Siegel) or `least_squares`. Theil–Sen here uses deterministic slope selection. Praat 7.0 can return different values on repeated runs over the full 1–50 ms fit interval. The reference tests use an exhaustive 1–2 ms fit for Theil–Sen and the full interval for least squares.
+- **Mel and MFCC** use `2595 * log10(1 + f / 700)` for filter placement, triangles linear in Hz, and unnormalized DCT-II including the sum of channel levels as `c0`. Recompute stored coefficients before comparing with versions through v0.5.0. The standalone `hz_to_mel` conversion retains its original scale.
+- **Resampling** for Burg and the power cepstrogram uses a Fourier cutoff before downsampling, a centred grid and depth-50 sinc interpolation. The general-purpose polyphase resampler keeps its Kaiser window.
+- **Shimmer** uses pulse-centred Hann-weighted RMS amplitudes. The left and right half widths are 0.2 times the respective neighbouring periods.
 - **Cross-correlation pitch, HNR & Voice Report** — `pitch_cc` uses a one-period template with `FCC_NORMAL` (SINC70). `harmonicity_cc` uses `FCC_ACCURATE` (SINC700) and defaults to one period. `harmonicity_ac` uses Praat's 4.5-effective / 9.0-physical Gaussian window. `point_process_cc`, `jitter`, `shimmer`, and `voice_breaks` compute local/RAP/PPQ5/DDP jitter, local/dB/APQ3/APQ5/APQ11/DDA shimmer, locally unvoiced frame fraction, voice break count, and degree of voice breaks.
 - **TD-PSOLA Manipulation**: piecewise-linear `DurationTier` time-warp integration + pitch-synchronous 2-period Hanning overlap-add over voiced pulse runs and 5 ms COLA Hanning synthesis over unvoiced spans.
 
@@ -290,7 +291,13 @@ Where the original engine specification and the Praat sources disagree, ngan fol
 
 CI compares the SDK with [frozen Praat 6.1.38 outputs](npm/test/fixtures/) for AC/CC pitch, voicing, HNR, intensity, Burg F1 and bandwidth, spectrogram power and spectral centroid. After building the SDK, run `npm --prefix npm run test:praat` for these checks alone. [The tests](npm/test/praat.test.mjs) specify tolerances in physical units. To deliberately update the reference, run `python3 npm/scripts/generate-praat-reference.py` with Python 3.12, NumPy 2.3.5 and praat-parselmouth 0.4.7 and review the changes. Routine tests need no Python installation.
 
-The test suites (`moon test` — 78 tests — and `npm --prefix npm test` — 30 tests) cover the analyzers, frozen Praat 6.1.38 reference checks, chunk boundaries, Worker Pool and streaming sessions. End-to-end verification in **Headless Microsoft Edge 159 (V8 WasmGC + 128-bit Wasm SIMD)** passed **13/13** browser checks: all 7 frozen Praat 6.1.38 fixture parity tests in-browser, Web Audio `decodeAudio()` (mono + 44.1 kHz stereo → 16 kHz resampling), `NganEngine.analyze()` intermediate reuse, `createNganWorkerPool()` recording-wide symmetric chunk alignment + cross-boundary voice break counting + capped linear-power matrix merging + `retainChunks: false` + `streamLongAudio()` + `AbortSignal`, isolated concurrent `NganStreamSession`s + ring-buffer wraparound, `AudioWorkletProcessor` (48 kHz → 16 kHz → `NganStreamSession` end-to-end in `OfflineAudioContext`), and 500-interval `TextGrid` segment summarization.
+[Praat 7.0 fixtures](npm/test/fixtures/praat7.json) also cover all detected Burg frequencies and bandwidths at default settings, six shimmer measures, CPPS fits and every MFCC coefficient on the test clips. To regenerate with Praat 7.0, run `praat --utf8 --run npm/scripts/praat7.praat > npm/test/fixtures/praat7.json` from the repository root. Keep the two signed little-endian PCM files unchanged.
+
+After `npm --prefix npm ci` and `npm --prefix npm run build`, run `node npm/node_modules/playwright/cli.js install chromium firefox webkit` once, then `npm --prefix npm run test:browser`. CI runs the real SDK, Web Audio, workers and AudioWorklet in each engine. See [joining long recordings](npm/README.md#joining-long-recordings) for frame counts, overlap and the bounded resampling policy.
+
+### Historical v0.5.0 results
+
+The following measurements predate the Praat 7 changes above. End-to-end verification in **Headless Microsoft Edge 159 (V8 WasmGC + 128-bit Wasm SIMD)** passed **13/13** browser checks: all 7 frozen Praat 6.1.38 fixture parity tests in-browser, Web Audio `decodeAudio()` (mono + 44.1 kHz stereo → 16 kHz resampling), `NganEngine.analyze()` intermediate reuse, `createNganWorkerPool()` recording-wide symmetric chunk alignment + cross-boundary voice break counting + capped linear-power matrix merging + `retainChunks: false` + `streamLongAudio()` + `AbortSignal`, isolated concurrent `NganStreamSession`s + ring-buffer wraparound, `AudioWorkletProcessor` (48 kHz → 16 kHz → `NganStreamSession` end-to-end in `OfflineAudioContext`), and 500-interval `TextGrid` segment summarization.
 
 Below are direct side-by-side measurements of `@wrinh/ngan` v0.5.0 (`223.77 KiB` / `229,138 B` `ngan.wasm`, compiled with `moonbitlang/core/simd` `f64x2` vectorization, linear-memory WASM staging, per-session workspace reuse, and Worker Pool) in **Headless Microsoft Edge 159 (V8 WasmGC + SIMD)** against **Praat 7.0** native C++ on identical 16 kHz mono WAV signals (`speech_5s.wav` = 5.0 s multi-segment voiced audio with two 0.3 s unvoiced breaks; `long_30s.wav` = 30.0 s tiled signal):
 

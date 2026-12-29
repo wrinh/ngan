@@ -53,180 +53,131 @@ fn find_abs_extremum(
       best_lo = i
     }
   }
-  // Parabolic refinement of maximum.
-  let mut t_hi = (best_hi.to_double() + 0.5) / sample_rate
-  let mut v_hi = max_v
-  if best_hi > 0 && best_hi < nx - 1 {
-    let ym = samples[best_hi - 1]
-    let y0 = samples[best_hi]
-    let yp = samples[best_hi + 1]
-    if ym <= y0 && yp <= y0 {
-      let d2 = ym - 2.0 * y0 + yp
-      if d2 < 0.0 {
-        let mut delta = 0.5 * (ym - yp) / d2
-        if delta < -0.5 {
-          delta = -0.5
-        } else if delta > 0.5 {
-          delta = 0.5
-        }
-        t_hi = (best_hi.to_double() + 0.5 + delta) / sample_rate
-        v_hi = y0 - 0.25 * (ym - yp) * delta
-      }
-    }
+  let k = if @math.abs(min_v) > @math.abs(max_v) { best_lo } else { best_hi }
+  if min_v == max_v {
+    return 0.5 * (i_min + i_max + 1).to_double() / sample_rate
   }
-  // Parabolic refinement of minimum.
-  let mut t_lo = (best_lo.to_double() + 0.5) / sample_rate
-  let mut v_lo = min_v
-  if best_lo > 0 && best_lo < nx - 1 {
-    let ym = samples[best_lo - 1]
-    let y0 = samples[best_lo]
-    let yp = samples[best_lo + 1]
-    if ym >= y0 && yp >= y0 {
-      let d2 = ym - 2.0 * y0 + yp
-      if d2 > 0.0 {
-        let mut delta = 0.5 * (ym - yp) / d2
-        if delta < -0.5 {
-          delta = -0.5
-        } else if delta > 0.5 {
-          delta = 0.5
-        }
-        t_lo = (best_lo.to_double() + 0.5 + delta) / sample_rate
-        v_lo = y0 - 0.25 * (ym - yp) * delta
-      }
-    }
-  }
-  if @math.abs(v_hi) >= @math.abs(v_lo) {
-    t_hi
+  let shift = if k > i_min && k < i_max {
+    let l = samples[k - 1]
+    let r = samples[k + 1]
+    0.5 * (r - l) / (2.0 * samples[k] - l - r)
   } else {
-    t_lo
+    0.0
   }
+  (k.to_double() + 0.5 + shift) / sample_rate
 }
 
 ///|
-/// Step one glottal period from `t_cur` in direction `dir` (+1 right,
-/// -1 left) by maximizing the mean-subtracted normalized
-/// cross-correlation of one `period`-long segment across lags in
-/// `[0.8 * period, 1.2 * period]`, returning `(t_next, peak_cc)`.
+// Sound_findMaximumCorrelation uses the *raw* normalized cross product,
+// integer window endpoints, and only samples shared by both windows.
+// Three rolling correlation values suffice to interpolate local maxima.
 fn cc_step(
   samples : FixedArray[Double],
-  nx : Int32,
-  sample_rate : Double,
-  t_cur : Double,
+  fs : Double,
+  t : Double,
   period : Double,
   dir : Int32,
-) -> (Double, Double)? {
-  let mut half_l = @math.round_int(0.5 * period * sample_rate)
-  if half_l < 1 {
-    half_l = 1
-  }
-  let win_len = 2 * half_l + 1
-  let i_cur = @math.round_int(t_cur * sample_rate - 0.5)
-  let mut lag_min = @math.floor_int(0.8 * period * sample_rate)
-  if lag_min < 1 {
-    lag_min = 1
-  }
-  let mut lag_max = @math.ceil_int(1.2 * period * sample_rate)
-  if lag_max <= lag_min {
-    lag_max = lag_min + 1
-  }
-  // Mean-subtracted reference period centred at i_cur.
-  let ref_base = i_cur - half_l
-  let ref_buf : FixedArray[Double] = FixedArray::make(win_len, 0.0)
-  let mut ref_sum = 0.0
-  for k in 0..<win_len {
-    let idx = ref_base + k
-    let val = if idx >= 0 && idx < nx { samples[idx] } else { 0.0 }
-    ref_buf[k] = val
-    ref_sum += val
-  }
-  let ref_mean = ref_sum / win_len.to_double()
-  let mut e_ref = 0.0
-  for k in 0..<win_len {
-    let v = ref_buf[k] - ref_mean
-    ref_buf[k] = v
-    e_ref += v * v
-  }
-  if e_ref <= 1.0e-300 {
-    return None
-  }
-  // Evaluate normalized cross-correlation over [lag_min - 1, lag_max + 1].
-  let lag_lo = if lag_min > 1 { lag_min - 1 } else { 1 }
-  let lag_hi = lag_max + 1
-  let n_lags = lag_hi - lag_lo + 1
-  let c_arr : FixedArray[Double] = FixedArray::make(n_lags, -2.0)
-  let win_len_d = win_len.to_double()
-  for li in 0..<n_lags {
-    let lag = lag_lo + li
-    let t_base = i_cur + dir * lag - half_l
-    if t_base + win_len <= 0 || t_base >= nx {
-      continue
+) -> (Double, Double, Double) {
+  let left = if dir > 0 { t + 0.8 * period } else { t - 1.25 * period }
+  let right = if dir > 0 { t + 1.25 * period } else { t - 0.8 * period }
+  let half = 0.5 * period
+  let begin = @math.floor_int((t - half) * fs)
+  let end = @math.floor_int((t + half) * fs)
+  let lo = @math.floor_int((left - half) * fs - 0.5)
+  let hi = @math.ceil_int((right - half) * fs - 0.5)
+  let mut prev = 0.0
+  let mut cur = 0.0
+  let mut best = -1.0
+  let mut peak = 0.0
+  let mut best_i = 0.0
+  let mut dr = 0.0
+  let mut d2 = 0.0
+  let n = samples.length()
+  // Away from the edges the template and its norm stay fixed. Keep
+  // candidate norms as direct sums even in very quiet windows to avoid
+  // cancellation when a strong pulse leaves the window.
+  let interior = begin >= 0 && end < n && lo >= 0 && hi + (end - begin) < n
+  let mut norm = 0.0
+  if interior {
+    for i in begin..<=end {
+      norm += samples[i] * samples[i]
     }
-    let mut dot = 0.0
-    let mut t_sum = 0.0
-    let mut t_sum2 = 0.0
-    if t_base >= 0 && t_base + win_len <= nx {
-      for k in 0..<win_len {
-        let val = samples[t_base + k]
-        dot += ref_buf[k] * val
-        t_sum += val
-        t_sum2 += val * val
+  }
+  let mut pending = 0.0
+  for j in lo..<=hi {
+    let shift = j - begin
+    let first = begin.max(0).max(-shift)
+    let last = end.min(n - 1).min(n - 1 - shift)
+    let next = if interior && (j - lo) % 2 == 1 {
+      pending
+    } else if interior && j < hi {
+      // Adjacent lags share the template. One lane per lag preserves the
+      // sample order of each dot product and the scalar peak decisions.
+      let mut dots = @simd.f64x2_splat(0.0)
+      let mut energy = @simd.f64x2_splat(0.0)
+      for i in begin..<=end {
+        let x = @simd.f64x2_splat(samples[i])
+        let y = @simd.f64x2_replace_lane(
+          @simd.f64x2_splat(samples[i + shift]),
+          samples[i + shift + 1],
+          1,
+        )
+        dots = @simd.f64x2_add(dots, @simd.f64x2_mul(x, y))
+        energy = @simd.f64x2_add(energy, @simd.f64x2_mul(y, y))
+      }
+      let d0 = norm * @simd.f64x2_extract_lane(energy, 0)
+      let d1 = norm * @simd.f64x2_extract_lane(energy, 1)
+      pending = if d1 > 0.0 {
+        @simd.f64x2_extract_lane(dots, 1) / d1.sqrt()
+      } else {
+        0.0
+      }
+      if d0 > 0.0 {
+        @simd.f64x2_extract_lane(dots, 0) / d0.sqrt()
+      } else {
+        0.0
       }
     } else {
-      for k in 0..<win_len {
-        let idx = t_base + k
-        let val = if idx >= 0 && idx < nx { samples[idx] } else { 0.0 }
-        dot += ref_buf[k] * val
-        t_sum += val
-        t_sum2 += val * val
+      let mut xy = 0.0
+      let mut xx = 0.0
+      let mut yy = 0.0
+      for i in first..<=last {
+        let x = samples[i]
+        let y = samples[i + shift]
+        xy += x * y
+        xx += x * x
+        yy += y * y
+      }
+      if xx * yy > 0.0 {
+        xy / (xx * yy).sqrt()
+      } else {
+        0.0
       }
     }
-    let e_t = t_sum2 - t_sum * t_sum / win_len_d
-    if e_t > 1.0e-300 {
-      let denom = (e_ref * e_t).sqrt()
-      if denom > 1.0e-300 {
-        c_arr[li] = dot / denom
+    if cur > best && cur >= prev && cur >= next {
+      best = cur
+      best_i = (shift - 1).to_double()
+      dr = 0.5 * (next - prev)
+      d2 = cur - prev + (cur - next)
+      peak = 0.0
+      for i in first..<=last {
+        peak = @math.dmax(peak, @math.abs(samples[i + shift]))
       }
     }
+    prev = cur
+    cur = next
   }
-  // Locate the best integer lag inside [lag_min, lag_max].
-  let start_li = lag_min - lag_lo
-  let end_li = lag_max - lag_lo
-  let mut best_li = start_li
-  let mut best_c = c_arr[start_li]
-  for li in (start_li + 1)..<=end_li {
-    if c_arr[li] > best_c {
-      best_c = c_arr[li]
-      best_li = li
-    }
+  let fallback = t + dir.to_double() * period
+  if best == -1.0 {
+    return (fallback, best, peak)
   }
-  if best_c <= -1.5 {
-    return None
+  let delta = if d2 > 0.0 { dr / d2 } else { 0.0 }
+  let time = t + (best_i + delta) / fs
+  if time >= left && time <= right {
+    (time, best + 0.5 * dr * delta, peak)
+  } else {
+    (fallback, @math.dmax(best, cur), peak)
   }
-  let best_lag = lag_lo + best_li
-  let mut exact_lag = best_lag.to_double()
-  let mut peak_cc = best_c
-  if best_li > 0 && best_li < n_lags - 1 {
-    let cm = c_arr[best_li - 1]
-    let c0 = c_arr[best_li]
-    let cp = c_arr[best_li + 1]
-    if cm > -1.5 && cp > -1.5 && cm <= c0 && cp <= c0 {
-      let d2 = cm - 2.0 * c0 + cp
-      if d2 < 0.0 {
-        let mut delta = 0.5 * (cm - cp) / d2
-        if delta < -0.5 {
-          delta = -0.5
-        } else if delta > 0.5 {
-          delta = 0.5
-        }
-        exact_lag = best_lag.to_double() + delta
-        peak_cc = c0 - 0.25 * (cm - cp) * delta
-      }
-    }
-  }
-  if exact_lag < 1.0 {
-    return None
-  }
-  Some((t_cur + dir.to_double() * exact_lag / sample_rate, peak_cc))
 }
 
 ///|
@@ -235,7 +186,7 @@ fn cc_step(
 ///
 /// For each contiguous voiced interval, anchors the first pulse at the
 /// absolute waveform extremum near the midpoint, then steps rightward
-/// and leftward using normalized cross-correlation in `[0.8 T0, 1.2 T0]`,
+/// and leftward using normalized cross-correlation in `[0.8 T0, 1.25 T0]`,
 /// pruning outer boundary pulses with correlation `< 0.3` and allowing
 /// one boundary extension step when correlation `> 0.7`.
 pub fn sound_and_pitch_to_point_process_cc(
@@ -253,6 +204,11 @@ pub fn sound_and_pitch_to_point_process_cc(
   }
   let nframes = pitch.frames.length()
   let all_points : Array[Double] = []
+  let mut global_peak = 0.0
+  for x in samples {
+    global_peak = @math.dmax(global_peak, @math.abs(x))
+  }
+  let mut added_right = -1.0e30
   let mut idx = 0
   while idx < nframes {
     if pitch.frames[idx].frequency is None {
@@ -286,79 +242,30 @@ pub fn sound_and_pitch_to_point_process_cc(
     let a_lo = @math.dmax(t_left, t_mid - 0.5 * t0_mid)
     let a_hi = @math.dmin(t_right, t_mid + 0.5 * t0_mid)
     let t1 = find_abs_extremum(samples, sample_rate, a_lo, a_hi)
-    // Rightward search from t1.
-    let right_pts : Array[(Double, Double)] = []
-    let mut t_cur = t1
-    let mut guard_steps = 0
-    let max_steps = @math.ceil_int((dur + 1.0) * sample_rate) + 16
-    while t_cur < t_right && guard_steps < max_steps {
-      guard_steps += 1
-      let f_loc = match pitch.value_at(t_cur) {
-        Some(f) => if f > 0.0 { f } else { f_mid }
-        None => f_mid
-      }
-      let period = 1.0 / f_loc
-      guard cc_step(samples, nx, sample_rate, t_cur, period, 1)
-        is Some((t_next, peak_cc)) else {
-        break
-      }
-      if t_next <= t_cur + 0.5 / sample_rate {
-        break
-      }
-      if t_next <= t_right {
-        right_pts.push((t_next, peak_cc))
-        t_cur = t_next
-      } else {
-        if t_next <= dur && peak_cc > 0.7 {
-          right_pts.push((t_next, peak_cc))
-        }
-        break
-      }
-    }
-    // Prune outer right-boundary pulses with correlation < 0.3.
-    while right_pts.length() > 0 && right_pts[right_pts.length() - 1].1 < 0.3 {
-      ignore(right_pts.pop())
-    }
-    // Leftward search from t1.
-    let left_pts : Array[(Double, Double)] = []
-    t_cur = t1
-    guard_steps = 0
-    while t_cur > t_left && guard_steps < max_steps {
-      guard_steps += 1
-      let f_loc = match pitch.value_at(t_cur) {
-        Some(f) => if f > 0.0 { f } else { f_mid }
-        None => f_mid
-      }
-      let period = 1.0 / f_loc
-      guard cc_step(samples, nx, sample_rate, t_cur, period, -1)
-        is Some((t_prev, peak_cc)) else {
-        break
-      }
-      if t_prev >= t_cur - 0.5 / sample_rate {
-        break
-      }
-      if t_prev >= t_left {
-        left_pts.push((t_prev, peak_cc))
-        t_cur = t_prev
-      } else {
-        if t_prev >= 0.0 && peak_cc > 0.7 {
-          left_pts.push((t_prev, peak_cc))
-        }
-        break
-      }
-    }
-    // Prune outer left-boundary pulses with correlation < 0.3.
-    while left_pts.length() > 0 && left_pts[left_pts.length() - 1].1 < 0.3 {
-      ignore(left_pts.pop())
-    }
-    let mut k = left_pts.length() - 1
-    while k >= 0 {
-      all_points.push(left_pts[k].0)
-      k -= 1
-    }
     all_points.push(t1)
-    for p in right_pts {
-      all_points.push(p.0)
+    for dir in [-1, 1] {
+      let mut t = t1
+      while t >= t_left && t <= t_right {
+        guard pitch.value_at(t) is Some(f) && f > 0.0 else { break }
+        let period = 1.0 / f
+        let (next, corr, peak) = cc_step(samples, sample_rate, t, period, dir)
+        if (next - t) * dir.to_double() <= 0.5 / sample_rate {
+          break
+        }
+        t = next
+        let outside = t < t_left || t > t_right
+        let accepted = if outside {
+          corr > 0.7 && peak > 0.023333 * global_peak
+        } else {
+          corr > 0.3 && (peak == 0.0 || peak > 0.01 * global_peak)
+        }
+        if accepted && (dir > 0 || t - added_right > 0.8 * period) {
+          all_points.push(t)
+          if dir > 0 {
+            added_right = t
+          }
+        }
+      }
     }
   }
   all_points.sort_by(fn(a, b) { if a < b { -1 } else if a > b { 1 } else { 0 } })

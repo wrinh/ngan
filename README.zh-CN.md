@@ -25,7 +25,7 @@
 | `@ngan.track_formants` | `Formant: Track...` | Viterbi 动态规划共振峰轨迹跟踪 |
 | `@ngan.spectrogram` | `To Spectrogram...` | 高斯窗 FFT 功率谱密度语谱图（Pa²/Hz） |
 | `@ngan.mel_spectrogram` / `bark_spectrogram` | `To MelSpectrogram...` / `To BarkSpectrogram...` | Mel 三角滤波器组与 Bark（Sekey–Hanson）听觉滤波器组（dB SPL） |
-| `@ngan.mfcc` / `mel_spectrogram_to_mfcc` | `To MFCC...` | 基于 Mel 滤波器组的正交 DCT-II 倒谱系数 |
+| `@ngan.mfcc` / `mel_spectrogram_to_mfcc` | `To MFCC...` | 基于 Mel 滤波器组的未归一化 DCT-II 倒谱系数 |
 | `@ngan.power_cepstrogram` / `cpps` | `To PowerCepstrogram...` / `Get CPPS...` | 对数功率谱实倒谱平方 + 二维平滑 + 稳健/最小二乘基线回归 CPPS（dB） |
 | `@ngan.ltas` / `spectrogram_to_ltas` | `To Ltas...` | 长时平均谱（dB/Hz）、频带均值与斜率 |
 | `@ngan.center_of_gravity` / `spectral_tilt` | `Get centre of gravity...` | 谱重心、谱斜率、H1–H2、Iseli et al. 共振峰校正 H1\*–H2\*、H1–A1..A3 |
@@ -33,7 +33,7 @@
 | `@ngan.parse_textgrid` / `analyze_textgrid_segments` | `.TextGrid` 与音段汇总 | Long/Short/Chronological TextGrid 解析 + F0/F1–F3/音强及 20%–50%–80% 动态轨迹点 |
 | `@ngan.to_manipulation` / `resynthesize_psola` | `To Manipulation` / OLA 重合成 | TD-PSOLA 基频曲线与时长层级（DurationTier）重合成 |
 
-算法均逐行对照 Praat 源码（`fon/Sound_to_Intensity.cpp`、`fon/Sound_to_Pitch.cpp`、`fon/Pitch.cpp`、`fon/Sound_to_Formant.cpp`、`fon/Sound_and_Spectrogram.cpp`、`dwtools/Cepstrum.cpp`、`dwtools/MFCC.cpp`、`dwsys/NUM2.cpp`）移植：窗函数、归一化方式、帧对齐公式与判决规则保持一致，详见下文 [*Praat 一致性说明*](#praat-一致性说明)。
+算法移植自 Praat，数值约定、参考测试及已知差异见下文。
 
 ## 快速开始（MoonBit）
 
@@ -163,7 +163,9 @@ await worker.terminate();
 
 `analyzeLongAudio` 默认同时返回分块和合并结果。设置 `retainChunks: false` 后，SDK 会逐块写入最终矩阵，返回空的 `chunks` 数组，保留 `totalChunks` 和进度回调。为便于回收分块矩阵，请避免在 `onChunk` 中长期保存分块引用。设置 `mergeResults: false` 时始终返回分块。
 
-分块时，所有帧都按整段录音的 Praat 对称时间网格定位。如果分析窗或重采样滤波器需要更多样本，SDK 会自动增加 `overlapDurationSeconds` 指定的边距。合并语音报告时，SDK 根据去掉重叠区后的脉冲间隔统计断音。频谱重心按各块有效区间的频谱权重合并，和整段只做一次 FFT 的结果可能略有差异。
+分块时，所有帧都按整段录音的 Praat 对称时间网格定位。如果分析窗或重采样滤波器需要更多样本，SDK 会自动增加 `overlapDurationSeconds` 指定的边距。合并语音报告时，SDK 按各指标在块内的有效观测数汇总基频、HNR、Jitter 和 Shimmer，根据去掉重叠区后的脉冲间隔统计断音。CPPS 按原始帧数加权，与输出列数无关。手动合并时请保留完整分块，包括 `voiceTotals`、`firstPulsePeriod` 和 `cppCount`。旧版分块缺少计数时仍按时长估算。频谱重心按各块有效区间的频谱权重合并，和整段只做一次 FFT 的结果可能略有差异。
+
+Burg 和 CPPS 降采样时，最多对 1,046,576 个输入样本共享整段 FFT 预处理。更长的录音按带重叠区的块独立滤波，以限制内存使用。滤波边界和各块独立跟踪的脉冲都可能造成与整段分析的差异。
 
 `maxTimeColumns` 限制整段录音的矩阵列数。语谱图、Mel/Bark 谱和功率倒谱图均在线性功率域取平均。如果一个输出列跨越多个块，请保留 `columnEdges`，按顺序把完整分块传给 `mergeChunkAnalyses(chunks, sampleRate, durationSeconds)`，以获得该列的最终结果。
 
@@ -220,15 +222,25 @@ ngan
 - **基频窗与自相关归一化**：周期 Hann 窗 `0.5 - 0.5 cos(2 pi (i + 1) / (N + 1))`；局部均值在 ±1 个最长基音周期内计算；自相关同时除以信号与窗函数的零延迟值 `rx(tau) = (ra(tau)/ra(0)) / (rw(tau)/rw(0))`，并使用 Boersma (1993) 式 (22) 的 Hann 加权 sinc 插值精修峰值。
 - **Filtered AC（Praat 6.4+）**：在自相关前执行频域高斯低通衰减滤波（`pitch_ceiling` 处衰减至 `attenuation_at_top`），默认采用 Praat 6.4+ 阈值（`50–800 Hz`、`voicing_threshold = 0.50`、`silence_threshold = 0.09`、`octave_cost = 0.055`），并支持 6 周期高斯窗 `very_accurate` 模式。
 - **短时分析帧对齐**：统一遵循 Praat `Sampled_shortTermAnalysis` 对称布局公式：`t1 = mid - 0.5 * n * dt + 0.5 * dt`。
-- **倒谱图与 CPPS**：重采样至 `2 * min(maximum_frequency, fs / 2)`、预加重并计算对数功率谱的实倒谱平方，支持平滑前/后去倾斜、直线/指数衰减基线回归（OLS 与 Tukey biweight 稳健回归）与抛物线寻峰。
-- **Mel / Bark 与 MFCC**：Mel 采用 `550 * ln(1 + f / 550)` 三角滤波器组；Bark 采用 `7 * ln(f/650 + sqrt(1 + (f/650)^2))` 与 Sekey & Hanson (1984) 听觉滤波器响应；MFCC 采用正交 DCT-II。
+- **Burg 共振峰和功率倒谱图** 使用居中的采样网格和深度 50 的 sinc 插值，降采样前先在频域截断。通用重采样接口仍使用 Kaiser 窗。
+- **Shimmer** 根据脉冲两侧各 0.2 个相邻周期计算 Hann 加权均方根振幅。
+- **CPPS** 默认按 Praat 7 的设置在平滑前去除指数衰减趋势，时间窗为 20 ms，倒频率窗为 0.5 ms。平滑后再次拟合趋势。SDK 的 `fitMethod` 支持 `robust_slow`（默认，Theil–Sen）、`robust`（Siegel）和 `least_squares`（最小二乘）。本项目确定性地选择斜率中位数。Praat 7.0 在默认 1–50 ms 区间的重复运行结果有波动，因此 Theil–Sen 回归使用 1–2 ms 穷举区间，最小二乘覆盖完整区间。
+- **Mel 和 MFCC** 使用 `2595 * log10(1 + f / 700)` 布置滤波器，三角权重按 Hz 线性变化。DCT-II 不归一化，`c0` 为各通道电平之和。与 v0.5.0 及更早版本的数据比较前请重新提取特征。独立的 `hz_to_mel` 接口保持原有标度。
 - **TD-PSOLA**：基于 `PointProcess` 与分段线性 `DurationTier` 积分进行时间规整，清浊音分段分别采用两周期对称 Hanning 窗基频同步叠加与 5 ms 恒定帧移 COLA 叠加合成。
 
 ## 真实浏览器性能与 Praat 对比
 
 CI 使用 [Praat 6.1.38 的固定参考数据](npm/test/fixtures/) 检查 AC/CC 音高、清浊音、谐噪比、声强、第一共振峰及带宽、语谱图和频谱重心。构建 SDK 后可运行 `npm --prefix npm run test:praat` 单独检查。[回归测试](npm/test/praat.test.mjs) 按物理量设置误差上限。仅在有意更新基准时，使用 Python 3.12、NumPy 2.3.5 和 praat-parselmouth 0.4.7 运行 `python3 npm/scripts/generate-praat-reference.py` 并检查差异。
 
-在 **Headless Microsoft Edge 159（V8 WasmGC + 128-bit Wasm SIMD）** 中完成了 **13/13** 项端到端真实浏览器测试：包括浏览器内全部 7 项 Praat 6.1.38 固定参考数据回归测试、Web Audio `decodeAudio()`（单声道与 44.1 kHz 立体声重采样至 16 kHz）、`NganEngine.analyze()` 中间结果复用、`createNganWorkerPool()` 整段对称帧网格对齐 / 跨块断音计数 / 限列矩阵线性功率拼接 / `retainChunks: false` / `streamLongAudio()` / `AbortSignal` 取消、同引擎多并发隔离 `NganStreamSession` 与环形缓冲区回绕、`OfflineAudioContext` 下 `AudioWorkletProcessor`（48 kHz → 16 kHz → `NganStreamSession`）端到端管线，以及 500 区间密集 `TextGrid` 汇总。
+新增的 [Praat 7.0 基准](npm/test/fixtures/praat7.json) 覆盖默认降采样后的全部共振峰及带宽、六项 Shimmer、四组 CPPS 参数和每帧的全部 MFCC 系数。可在仓库根目录用 Praat 7.0 运行 `praat --utf8 --run npm/scripts/praat7.praat > npm/test/fixtures/praat7.json` 重新生成。常规测试直接读取已保存的结果。
+
+运行 `npm --prefix npm ci` 和 `npm --prefix npm run build` 后，首次使用时执行 `node npm/node_modules/playwright/cli.js install chromium firefox webkit`。随后用 `npm --prefix npm run test:browser` 执行真实浏览器测试。CI 在 Linux 上分别运行三种引擎。Windows 版 Playwright WebKit 缺少 Web Audio 接口时，会明确跳过解码和 AudioWorklet 两项。
+
+构建后运行 `npm --prefix npm run bench`，可以在同一段 5 秒合成音频上测量各项分析的耗时中位数。追加 `-- /旧构建的绝对路径/dist/index.js` 可交替运行两版，比较耗时变化。跨版本比较时请注意默认 CPPS 和 Burg 算法的变化。浏览器测试还会报告 512 ms 参考音频的联合分析耗时。
+
+### v0.5.0 历史测试结果
+
+以下计时数据采集于本轮 Praat 7 对齐之前。在 **Headless Microsoft Edge 159（V8 WasmGC + 128-bit Wasm SIMD）** 中完成了 **13/13** 项端到端真实浏览器测试：包括浏览器内全部 7 项 Praat 6.1.38 固定参考数据回归测试、Web Audio `decodeAudio()`（单声道与 44.1 kHz 立体声重采样至 16 kHz）、`NganEngine.analyze()` 中间结果复用、`createNganWorkerPool()` 整段对称帧网格对齐 / 跨块断音计数 / 限列矩阵线性功率拼接 / `retainChunks: false` / `streamLongAudio()` / `AbortSignal` 取消、同引擎多并发隔离 `NganStreamSession` 与环形缓冲区回绕、`OfflineAudioContext` 下 `AudioWorkletProcessor`（48 kHz → 16 kHz → `NganStreamSession`）端到端管线，以及 500 区间密集 `TextGrid` 汇总。
 
 以下为在 **Headless Microsoft Edge 159（V8 WasmGC + 128-bit Wasm SIMD）** 中实测 `@wrinh/ngan` v0.5.0（`ngan.wasm` 体积 `223.77 KiB` / `229,138 B`，启用 `moonbitlang/core/simd` `f64x2` 向量化、线性内存 WASM 暂存、会话级工作区复用与 Worker Pool）并与同机原生 **Praat 7.0**（C++）在完全相同的 16 kHz 单声道 WAV 测试集上的对比结果（`speech_5s.wav` 为 5.0 秒含两段 0.3 秒清音/静音断音的多段元音；`long_30s.wav` 为 30.0 秒音频）：
 

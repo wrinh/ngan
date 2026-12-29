@@ -129,6 +129,50 @@ test "real fft plan matches complex fft power, inverse, and autocorrelation" {
 }
 
 ///|
+test "real power preserves quiet bins next to an exact sinusoid" {
+  for n in [8, 32, 256, 1024] {
+    let x = FixedArray::make(n, 0.0)
+    let power = FixedArray::make(n / 2 + 1, 0.0)
+    for i in 0..<n {
+      let angle = 2.0 * @math.PI * i.to_double() / n.to_double()
+      x[i] = @math.sin(angle) +
+        1.0e-9 * @math.cos((n / 2 - 1).to_double() * angle)
+    }
+    RealFftPlan::new(n).forward_power(x, n, power)
+    for p in power {
+      assert_true(p >= 0.0)
+    }
+    assert_true(approx(power[n / 2 - 1] / power[1], 1.0e-18, 1.0e-23))
+  }
+}
+
+///|
+test "Praat resampling keeps the centered grid and phase across a slice" {
+  let x = FixedArray::make(1601, 0.0)
+  for i in 0..<x.length() {
+    x[i] = prand(i)
+  }
+  // Upsampling isolates phase and sinc support from the global FFT cutoff.
+  let full = praat_resample(x, fs_in=16000.0, fs_out=22050.0)
+  let slice = FixedArray::make(912, 0.0)
+  for i in 0..<slice.length() {
+    slice[i] = x[317 + i]
+  }
+  let part = praat_resample(
+    slice,
+    fs_in=16000.0,
+    fs_out=22050.0,
+    offset=317.0 / 16000.0,
+    duration=1601.0 / 16000.0,
+  )
+  assert_eq(full.length(), 2206)
+  let first = @math.round_int(317.0 * 22050.0 / 16000.0)
+  for i in 70..<(part.length() - 70) {
+    assert_true(approx(part[i], full[first + i], 1.0e-11))
+  }
+}
+
+///|
 test "fft autocorrelation matches direct computation" {
   let n = 64
   let x : FixedArray[Double] = FixedArray::make(n, 0.0)

@@ -190,3 +190,51 @@ pub(all) struct VoiceReport {
   jitter : JitterMetrics
   shimmer : ShimmerMetrics
 }
+
+///|
+/// Additive sums and observation counts for a half-open chunk core.
+/// Overlap supplies neighbours for RAP, PPQ and APQ, never extra centres.
+#derive(ToJson)
+pub(all) struct VoiceTotals {
+  start : Double
+  end : Double
+  mut frames : Int32
+  mut pitch : (Double, Int32)
+  mut hnr : (Double, Int32)
+  mut period : (Double, Int32)
+  mut jitter : (Double, Int32)
+  mut rap : (Double, Int32)
+  mut ppq5 : (Double, Int32)
+  mut amplitude : (Double, Int32)
+  // Last amplitude of the padded tier, if it belongs to this core.
+  mut trailing : Double
+  mut shimmer : (Double, Int32)
+  mut db : (Double, Int32)
+  mut apq3 : (Double, Int32)
+  mut apq5 : (Double, Int32)
+  mut apq11 : (Double, Int32)
+}
+
+///|
+/// Start accumulating measurements for the core [start, end), in slice seconds.
+pub fn VoiceTotals::new(start : Double, end : Double) -> VoiceTotals {
+  let zero = (0.0, 0)
+  {
+    start,
+    end,
+    frames: 0,
+    pitch: zero,
+    hnr: zero,
+    period: zero,
+    jitter: zero,
+    rap: zero,
+    ppq5: zero,
+    amplitude: zero,
+    trailing: 0.0,
+    shimmer: zero,
+    db: zero,
+    apq3: zero,
+    apq5: zero,
+    apq11: zero,
+  }
+}

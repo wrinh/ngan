@@ -5,7 +5,7 @@
 // intermediate results when multiple analyses run on the same audio buffer:
 // - `pitch` + `harmonicity` + `voice_report` share `PitchTier`, `HarmonicityTier`,
 //   `PointProcess`, and global signal statistics (`gmean`, `global_peak`)
-// - `formants` + `power_cepstrogram`/`cpps` share band-limited `sinc_resample`
+// - `formants` + `power_cepstrogram`/`cpps` share the Praat-compatible resampler
 //   and first-order pre-emphasis buffers
 // - `mel_spectrogram` + `bark_spectrogram` + `mfcc` share STFT frame power
 //   spectra and `FilterBankMatrix`
@@ -216,6 +216,7 @@ priv struct FrameBuffers {
 struct AnalysisContext {
   buffers : FrameBuffers?
   span : @types.AnalysisSpan?
+  already_resampled : Bool
   samples : FixedArray[Double]
   sample_rate : Double
   mut hits : Int32
@@ -246,10 +247,12 @@ pub fn AnalysisContext::sample_rate(self : AnalysisContext) -> Double {
 /// For repeated sliding windows, `reuse_buffers` keeps plans and scratch
 /// across `clear_cache()`. Clear the cache after each change to the samples.
 /// Access one context sequentially, including its mutable FFT plan.
+/// Set `already_resampled` for slices of a precomputed Praat sampling grid.
 pub fn AnalysisContext::new(
   samples : FixedArray[Double],
   sample_rate~ : Double,
   span? : @types.AnalysisSpan,
+  already_resampled~ : Bool = false,
   reuse_buffers~ : Bool = false,
 ) -> AnalysisContext {
   let buffers = if reuse_buffers {
@@ -262,6 +265,7 @@ pub fn AnalysisContext::new(
     samples,
     sample_rate,
     span,
+    already_resampled,
     hits: 0,
     misses: 0,
     global_stats: None,
@@ -354,10 +358,74 @@ fn AnalysisContext::resampled_span(
   fs : Double,
 ) -> @types.AnalysisSpan? {
   guard self.span is Some(s) else { return None }
-  // sinc_resample rounds its output length to the nearest whole sample.
-  let total = @math.floor(s.duration * self.sample_rate + 0.5)
-  let duration = @math.floor(total * (fs / self.sample_rate) + 0.5) / fs
+  let duration = @math.floor(s.duration * fs + 0.5) / fs
   Some({ ..s, duration, })
+}
+
+///|
+// Resampling rounds the number of samples but preserves the original
+// recording midpoint. Praat uses the rounded duration for frame counts
+// and x1 for positioning. These differ by up to half a sample.
+fn resampled_grid(
+  n : Int32,
+  fs : Double,
+  width : Double,
+  dt : Double,
+  span : @types.AnalysisSpan?,
+  input_duration : Double?,
+  burg~ : Bool,
+) -> (FrameGrid, Double)? {
+  let dur = resampled_slice_duration(n, fs, span)
+  let full = match span {
+    Some(s) => s.duration
+    None => dur
+  }
+  let dx = 1.0 / fs
+  let nx = @math.round_int(full * fs)
+  let physical = nx.to_double() * dx
+  if width > physical || dt <= 0.0 {
+    return None
+  }
+  let count = @math.floor_int((physical - width) / dt) + 1
+  let x1 = match input_duration {
+    Some(t) => 0.5 * (t - (nx - 1).to_double() / fs)
+    None => 0.5 * dx
+  }
+  let t1 = if burg {
+    x1 + 0.5 * (physical - dx - (count - 1).to_double() * dt)
+  } else {
+    let mid = x1 - 0.5 * dx + 0.5 * physical
+    mid - 0.5 * count.to_double() * dt + 0.5 * dt
+  }
+  // The physical edges move with the first sample. Otherwise a frame
+  // exactly touching either edge can disappear from the sliced result.
+  guard slice_frame_grid(
+      count,
+      t1,
+      dt,
+      dur,
+      width,
+      span,
+      edge_shift=x1 - 0.5 * dx,
+    )
+    is Some(grid) else {
+    return None
+  }
+  Some((grid, x1))
+}
+
+///|
+fn AnalysisContext::input_duration(
+  self : AnalysisContext,
+  fs : Double,
+) -> Double? {
+  if fs == self.sample_rate && !self.already_resampled {
+    return None
+  }
+  match self.span {
+    Some(s) => Some(s.duration)
+    None => Some(self.samples.length().to_double() / self.sample_rate)
+  }
 }
 
 ///|
@@ -391,7 +459,7 @@ fn AnalysisContext::get_resampled(
     (self.samples, self.sample_rate)
   } else if self.span is Some(s) {
     (
-      @dsp.sinc_resample_slice(
+      @dsp.praat_resample(
         self.samples,
         fs_in=self.sample_rate,
         fs_out=target_fs,
@@ -402,7 +470,11 @@ fn AnalysisContext::get_resampled(
     )
   } else {
     (
-      @dsp.sinc_resample(self.samples, ratio=target_fs / self.sample_rate),
+      @dsp.praat_resample(
+        self.samples,
+        fs_in=self.sample_rate,
+        fs_out=target_fs,
+      ),
       target_fs,
     )
   }
@@ -774,6 +846,7 @@ fn AnalysisContext::get_point_process(
 /// calls also hit the cache.
 pub fn AnalysisContext::voice_report(
   self : AnalysisContext,
+  totals? : @types.VoiceTotals,
   tmin~ : Double = 0.0,
   tmax~ : Double = 0.0,
   pitch_floor~ : Double = 75.0,
@@ -810,6 +883,7 @@ pub fn AnalysisContext::voice_report(
     use_filtered_ac~,
     pitch=pt,
     harmonicity=hnr,
+    totals?,
     pulses=pp,
   )
 }
@@ -857,6 +931,7 @@ pub fn AnalysisContext::formants(
   let res = formants_core(
     data,
     buffers?=self.buffers,
+    input_duration?=self.input_duration(fs),
     span?=self.resampled_span(fs),
     fs~,
     time_step~,
@@ -898,9 +973,7 @@ pub fn AnalysisContext::power_cepstrogram(
     }
   }
   self.misses += 1
-  let nyquist_in = 0.5 * self.sample_rate
-  let fmax = @math.dmin(maximum_frequency, nyquist_in)
-  let target_fs = 2.0 * fmax
+  let target_fs = 2.0 * maximum_frequency
   let (data, fs) = self.preprocessed(
     target_fs~,
     pre_emphasis_from~,
@@ -908,6 +981,7 @@ pub fn AnalysisContext::power_cepstrogram(
   )
   let res = power_cepstrogram_from_preprocessed(
     data,
+    input_duration?=self.input_duration(fs),
     span?=self.resampled_span(fs),
     fs~,
     pitch_floor~,
@@ -1140,7 +1214,11 @@ pub fn AnalysisContext::mfcc(
     distance_between_filters~,
     maximum_frequency~,
   )
-  mel_spectrogram_to_mfcc(mel_spec, number_of_coefficients~)
+  mel_spectrogram_to_mfcc(
+    mel_spec,
+    number_of_coefficients~,
+    maximum_mel=mel_ceiling(self.sample_rate, maximum_frequency),
+  )
 }
 
 ///|

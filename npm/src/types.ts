@@ -154,6 +154,19 @@ export interface VoiceReport {
   shimmer: ShimmerMetrics;
 }
 
+type VoiceMeasure =
+  'pitch' | 'hnr' | 'period' | 'jitter' | 'rap' | 'ppq5' | 'amplitude' |
+  'shimmer' | 'db' | 'apq3' | 'apq5' | 'apq11';
+
+/** Each tuple contains an unnormalized sum and its observation count. */
+export type VoiceTotals = Record<VoiceMeasure, [number, number]> & {
+  start: number;
+  end: number;
+  frames: number;
+  /** Last tier amplitude omitted from this core's mean, or zero. */
+  trailing: number;
+};
+
 /** Options for voice perturbation analysis. */
 export interface VoiceReportOptions {
   pitchFloor?: number;
@@ -190,6 +203,12 @@ export interface CppsOptions {
   maximumFrequency?: number;
   preEmphasisFrom?: number;
   subtractTiltBeforeSmoothing?: boolean;
+  /** Praat 7 defaults to exponential decay and Theil-Sen (Robust slow). */
+  lineType?: 'straight' | 'exponential_decay';
+  fitMethod?: 'robust_slow' | 'robust' | 'least_squares';
+  tiltLineQuefrencyMin?: number;
+  tiltLineQuefrencyMax?: number;
+  interpolation?: 'parabolic' | 'none';
   timeAveragingWindow?: number;
   quefrencyAveragingWindow?: number;
   peakSearchPitchFloor?: number;
@@ -545,6 +564,12 @@ export interface AudioChunkAnalysisResult {
   voiceReport?: VoiceReport;
   /** Inter-pulse gap threshold in seconds used by this voice report. */
   voiceBreakPeriod?: number;
+  /** Sums and counts from the non-overlapping core. Preserve when merging. */
+  voiceTotals?: VoiceTotals;
+  /** Period leading into the first core pulse, measured using padded audio. */
+  firstPulsePeriod?: number;
+  /** Number of native-resolution CPP observations in this core. */
+  cppCount?: number;
   /** Preserve these partial sums when passing capped chunks to `mergeChunkAnalyses`. */
   columnEdges?: Partial<Record<
     'spectrogram' | 'melSpectrogram' | 'barkSpectrogram' | 'cepstrogram',
@@ -642,7 +667,9 @@ export interface NganWasmExports extends WebAssembly.Exports {
   memory: WebAssembly.Memory;
   analyze_csv(samplesCsv: string, fs: number): string;
   alloc_samples(len: number): number;
+  resample_for_chunks(fs: number, targetFs: number): void;
   begin_chunk(fs: number, offset: number, duration: number): void;
+  begin_resampled_chunk(fs: number, offset: number, duration: number): void;
   set_sample(index: number, value: number): void;
   get_sample(index: number): number;
   samples_len(): number;
@@ -810,6 +837,11 @@ export interface NganWasmExports extends WebAssembly.Exports {
     maxAmplitudeFactor: number,
     useFilteredAc: number,
   ): string;
+  analyze_voice_chunk_json(
+    fs: number, pitchFloor: number, pitchCeiling: number,
+    maxPeriodFactor: number, maxAmplitudeFactor: number, useFilteredAc: number,
+    start: number, end: number,
+  ): string;
   analyze_voice_report_flat_json(
     fs: number,
     pitchFloor: number,
@@ -845,6 +877,22 @@ export interface NganWasmExports extends WebAssembly.Exports {
     peakSearchPitchCeiling: number,
     includeCepstrogram: number,
     maxTimeColumns: number,
+  ): string;
+  analyze_cepstrogram_cpps_v2_meta_json(
+    fs: number,
+    pitchFloor: number,
+    timeStep: number,
+    maximumFrequency: number,
+    preEmphasisFrom: number,
+    subtractTiltBeforeSmoothing: number,
+    timeAveragingWindow: number,
+    quefrencyAveragingWindow: number,
+    peakSearchPitchFloor: number,
+    peakSearchPitchCeiling: number,
+    includeCepstrogram: number,
+    maxTimeColumns: number,
+    qmin: number, qmax: number, exponential: number, fit: number,
+    noInterpolation: number, start: number, end: number,
   ): string;
   analyze_cepstrogram_cpps_json(
     fs: number,

@@ -58,6 +58,17 @@ pub fn clear_analysis_cache() -> Unit {
 }
 
 ///|
+/// Prepare a recording-wide FFT cutoff once before the SDK splits the samples.
+#export_name("resample_for_chunks")
+pub fn resample_for_chunks(fs : Double, target_fs : Double) -> Unit {
+  let (data, _) = get_context(fs).preprocessed(
+    target_fs~,
+    apply_pre_emphasis=false,
+  )
+  state.out_matrix = data
+}
+
+///|
 /// Bind the active samples to the full recording grid for overlap-save analysis.
 /// The next sample upload invalidates this context as usual.
 #export_name("begin_chunk")
@@ -67,6 +78,25 @@ pub fn begin_chunk(fs : Double, offset : Double, duration : Double) -> Unit {
       offset,
       duration,
     }),
+  )
+}
+
+///|
+/// Bind a slice of a globally resampled recording, retaining its original
+/// duration for the centred first sample even at exact rate ratios.
+#export_name("begin_resampled_chunk")
+pub fn begin_resampled_chunk(
+  fs : Double,
+  offset : Double,
+  duration : Double,
+) -> Unit {
+  state.cache = Some(
+    @ngan.AnalysisContext::new(
+      state.samples,
+      sample_rate=fs,
+      span={ offset, duration, },
+      already_resampled=true,
+    ),
   )
 }
 
@@ -1015,14 +1045,58 @@ pub fn analyze_cepstrogram_cpps_meta_json(
   include_cepstrogram : Int32,
   max_time_columns : Int32,
 ) -> String {
+  analyze_cepstrogram_cpps_v2_meta_json(
+    fs, pitch_floor, time_step, maximum_frequency, pre_emphasis_from, subtract_tilt_before_smoothing,
+    time_averaging_window, quefrency_averaging_window, peak_search_pitch_floor, peak_search_pitch_ceiling,
+    include_cepstrogram, max_time_columns, 0.001, 0.05, 1, 0, 0, 0.0, 0.0,
+  )
+}
+
+///|
+/// Praat 7 trend and peak controls, with an optional half-open chunk core.
+#export_name("analyze_cepstrogram_cpps_v2_meta_json")
+pub fn analyze_cepstrogram_cpps_v2_meta_json(
+  fs : Double,
+  pitch_floor : Double,
+  time_step : Double,
+  maximum_frequency : Double,
+  pre_emphasis_from : Double,
+  subtract_tilt_before_smoothing : Int32,
+  time_averaging_window : Double,
+  quefrency_averaging_window : Double,
+  peak_search_pitch_floor : Double,
+  peak_search_pitch_ceiling : Double,
+  include_cepstrogram : Int32,
+  max_time_columns : Int32,
+  qmin : Double,
+  qmax : Double,
+  exponential : Int32,
+  fit : Int32,
+  no_interpolation : Int32,
+  start : Double,
+  end : Double,
+) -> String {
   let pc = get_context(fs).power_cepstrogram(
     pitch_floor~,
     time_step~,
     maximum_frequency~,
     pre_emphasis_from~,
   )
+  let range = if end > start { Some((start, end)) } else { None }
   let cpps_val = @ngan.cpps(
     pc,
+    frame_range?=range,
+    tilt_line_quefrency_min=qmin,
+    tilt_line_quefrency_max=qmax,
+    line_type=if exponential != 0 { "exponential_decay" } else { "straight" },
+    interpolation=if no_interpolation != 0 { "none" } else { "parabolic" },
+    fit_method=if fit == 1 {
+      "least_squares"
+    } else if fit == 2 {
+      "robust"
+    } else {
+      "robust_slow"
+    },
     subtract_tilt_before_smoothing=subtract_tilt_before_smoothing != 0,
     time_averaging_window~,
     quefrency_averaging_window~,
@@ -1030,7 +1104,17 @@ pub fn analyze_cepstrogram_cpps_meta_json(
     peak_search_pitch_ceiling~,
   )
   let sb = StringBuilder()
-  sb <+ "{\"cppsDb\": \{fmt_opt_double(cpps_val)}, \"cepstrogram\": "
+  let mut count = 0
+  if cpps_val is Some(_) {
+    for i in 0..<pc.number_of_time_frames {
+      let t = pc.t1 + i.to_double() * pc.dt
+      if end <= start || (t >= start - 1.0e-9 && t < end - 1.0e-9) {
+        count += 1
+      }
+    }
+  }
+  sb <+
+    "{\"cppCount\": \{count}, \"cppsDb\": \{fmt_opt_double(cpps_val)}, \"cepstrogram\": "
   if include_cepstrogram != 0 {
     let nt = pc.number_of_time_frames
     let nq = pc.number_of_quefrency_bins
@@ -2005,6 +2089,31 @@ pub fn analyze_mfcc_flat_json(
 ///|
 /// Zero-JSON flat readout for Voice Report: stores `vr.pulses` directly in
 /// `state.out_matrix` and returns only scalar metrics as compact JSON.
+#export_name("analyze_voice_chunk_json")
+pub fn analyze_voice_chunk_json(
+  fs : Double,
+  pitch_floor : Double,
+  pitch_ceiling : Double,
+  max_period_factor : Double,
+  max_amplitude_factor : Double,
+  use_filtered_ac : Int32,
+  start : Double,
+  end : Double,
+) -> String {
+  let totals = @ngan.VoiceTotals::new(start, end)
+  let report = get_context(fs).voice_report(
+    pitch_floor~,
+    pitch_ceiling~,
+    max_period_factor~,
+    max_amplitude_factor~,
+    use_filtered_ac=use_filtered_ac != 0,
+    totals~,
+  )
+  state.out_matrix = report.pulses
+  ToJson::to_json(totals).stringify()
+}
+
+///|
 #export_name("analyze_voice_report_flat_json")
 pub fn analyze_voice_report_flat_json(
   fs : Double,

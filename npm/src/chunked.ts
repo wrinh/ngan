@@ -30,6 +30,7 @@ import type {
   SpectrogramOptions,
   VoiceReport,
   VoiceReportOptions,
+  VoiceTotals,
 } from './types.js';
 
 function createAbortError(): Error {
@@ -51,6 +52,33 @@ function sliceSamples(
     return samples.subarray(start, end);
   }
   return samples.slice(start, end);
+}
+
+/** @internal An un-emphasized analysis signal on its target sampling grid. */
+export type PreparedRate = { rate: number; samples: Float64Array };
+
+/** @internal Use the global FFT on recordings that fit one bounded plan.
+ * For longer inputs keep the FFT and temporary buffers local to the padded
+ * slice. Never allocate a recording-sized FFT for multi-hour streaming. */
+export function chunkRates(n: number, fs: number, opts: LongAudioAnalysisOptions, chunks: number) {
+  if (chunks <= 1 || n + 2000 > 2 ** 20) return [];
+  const rates = new Set<number>();
+  const formants = resolveOpt<FormantOptions>(opts.formants, true);
+  const cpps = resolveOpt<CppsOptions>(opts.cpps, false);
+  for (const rate of [
+    formants && 2 * (formants.maxFormantFreq ?? 5500),
+    cpps && 2 * (cpps.maximumFrequency ?? 5000),
+  ]) {
+    if (rate && rate > 0 && rate < fs) rates.add(rate);
+  }
+  return Array.from(rates);
+}
+
+/** @internal Worker messages transfer only the subrange used by this chunk. */
+export function sliceRates(rates: PreparedRate[], d: AudioChunkDescriptor): PreparedRate[] {
+  return rates.map(({ rate, samples }) => ({
+    rate, samples: samples.slice(Math.round(d.sliceStartTime * rate), Math.round(d.sliceEndTime * rate)),
+  }));
 }
 
 /**
@@ -472,6 +500,120 @@ function voiceBreaks(pulses: number[], start: number, end: number, period: numbe
   };
 }
 
+function mergeVoiceReports(chunks: AudioChunkAnalysisResult[], duration: number): VoiceReport {
+  const pulses: number[] = [];
+  const stats: VoiceTotals[] = [];
+  const period = chunks.find(c => c.voiceBreakPeriod !== undefined)?.voiceBreakPeriod ?? 1.25 / 75;
+  let legacy = false;
+  for (const c of chunks) {
+    if (!c.voiceReport) continue;
+    if (c.voiceTotals) stats.push(c.voiceTotals);
+    else legacy = true;
+
+    // Independent pulse searches can anchor on opposite extrema. At a
+    // seam only, reject a double detection closer than 0.8 cycles on
+    // both local grids. Never infer a period from a voice break.
+    const next = c.voiceReport.pulses;
+    const n = pulses.length;
+    const left = n > 1 ? pulses[n - 1]! - pulses[n - 2]! : Infinity;
+    const right = c.firstPulsePeriod ?? Infinity;
+    const duplicate = next.length > 0 && left <= period && right <= period &&
+      next[0]! - pulses[n - 1]! < 0.8 * Math.min(left, right);
+    for (let i = duplicate ? 1 : 0; i < next.length; i++) pulses.push(next[i]!);
+  }
+  if (!legacy) return summarizeVoice(stats, pulses, 0, duration, period);
+
+  // Saved chunks and older WASM binaries may lack observation counts.
+  const average = (pick: (v: VoiceReport) => number | null): number | null => {
+    let sum = 0, weight = 0;
+    for (const c of chunks) {
+      if (!c.voiceReport) continue;
+      const v = pick(c.voiceReport);
+      if (v !== null && Number.isFinite(v)) {
+        const w = Math.max(c.duration, 1e-6);
+        sum += v * w;
+        weight += w;
+      }
+    }
+    return weight ? sum / weight : null;
+  };
+  return {
+    pulses,
+    meanPitchHz: average(v => v.meanPitchHz),
+    meanHnrDb: average(v => v.meanHnrDb),
+    fractionLocallyUnvoiced: average(v => v.fractionLocallyUnvoiced) ?? 0,
+    ...voiceBreaks(pulses, 0, duration, period),
+    jitter: {
+      localRel: average(v => v.jitter.localRel),
+      localAbs: average(v => v.jitter.localAbs),
+      rap: average(v => v.jitter.rap),
+      ppq5: average(v => v.jitter.ppq5),
+      ddp: average(v => v.jitter.ddp),
+    },
+    shimmer: {
+      localRel: average(v => v.shimmer.localRel),
+      localDb: average(v => v.shimmer.localDb),
+      apq3: average(v => v.shimmer.apq3),
+      apq5: average(v => v.shimmer.apq5),
+      apq11: average(v => v.shimmer.apq11),
+      dda: average(v => v.shimmer.dda),
+    },
+  };
+}
+
+// Each numerator has its own population. In particular the denominator
+// for APQ is the tier's mean amplitude, not the number of accepted APQ
+// neighbourhoods. Overlap is used to test neighbours but never as weight.
+function summarizeVoice(
+  stats: VoiceTotals[], pulses: number[], start: number, end: number, period: number,
+): VoiceReport {
+  const totals = (key: Exclude<keyof VoiceTotals, 'frames' | 'start' | 'end' | 'trailing'>) => {
+    let sum = 0, count = 0;
+    for (const core of stats) {
+      sum += core[key][0];
+      count += core[key][1];
+    }
+    return { value: count ? sum / count : null, count };
+  };
+  const divide = (value: number | null, by: number | null) =>
+    value !== null && by !== null && by > 0 ? value / by : null;
+  const triple = (value: number | null) => value === null ? null : value * 3;
+  const pitch = totals('pitch');
+  const frames = stats.reduce((n, x) => n + x.frames, 0);
+  const meanPeriod = totals('period').value;
+  // Praat omits only the final amplitude of the entire tier. Carry a
+  // slice's last point across any number of completely silent chunks.
+  let ampSum = 0, ampCount = 0, pending = 0;
+  for (const core of stats) {
+    const [sum, count] = core.amplitude;
+    if (!count && !core.trailing) continue;
+    ampSum += sum + pending;
+    ampCount += count + (pending > 0 ? 1 : 0);
+    pending = core.trailing;
+  }
+  const amplitude = ampCount ? ampSum / ampCount : null;
+  const localAbs = totals('jitter').value;
+  const rap = divide(totals('rap').value, meanPeriod);
+  const apq3 = divide(totals('apq3').value, amplitude);
+  return {
+    pulses,
+    meanPitchHz: pitch.value,
+    meanHnrDb: totals('hnr').value,
+    fractionLocallyUnvoiced: frames > 0 ? (frames - pitch.count) / frames : 1,
+    ...voiceBreaks(pulses, start, end, period),
+    jitter: {
+      localAbs, localRel: divide(localAbs, meanPeriod), rap,
+      ppq5: divide(totals('ppq5').value, meanPeriod), ddp: triple(rap),
+    },
+    shimmer: {
+      localRel: divide(totals('shimmer').value, amplitude),
+      localDb: totals('db').value, apq3,
+      apq5: divide(totals('apq5').value, amplitude),
+      apq11: divide(totals('apq11').value, amplitude), dda: triple(apq3),
+    },
+  };
+}
+
 function trimVoiceReport(
   vr: VoiceReport,
   offset: number,
@@ -527,19 +669,22 @@ function windowPadding(options: LongAudioAnalysisOptions, sampleRate: number): n
     const periods = cc ? Math.max(1, ((hnr.periodsPerWindow ?? 1) + 1) / 2) : hnr.periodsPerWindow ?? 4.5;
     seconds = Math.max(seconds, periods / (hnr.minPitch || 75) + (cc ? ccPadding : 0));
   }
-  if (voice) seconds = Math.max(seconds, 4.5 / (voice.pitchFloor || 75));
+  // APQ11 needs five neighbours, one more pulse to estimate their RMS,
+  // and enough context to place the outer pulse in a voiced interval.
+  if (voice) seconds = Math.max(seconds, 11 / (voice.pitchFloor || 75));
   // Include the sinc kernel and the preceding pre-emphasis sample.
   function includeResampledWindow(half: number, rate: number) {
     if (!(rate > 0)) return;
-    const taps = rate === sampleRate ? 0 : 32 / Math.min(sampleRate, 0.94 * rate);
+    const taps = rate === sampleRate ? 0 : 50 / sampleRate;
     seconds = Math.max(seconds, half + taps + 2 / rate);
   }
   if (formants) {
     includeResampledWindow(formants.windowLength ?? 0.025, 2 * (formants.maxFormantFreq ?? 5500));
   }
   if (cpps) {
-    includeResampledWindow(3 / (cpps.pitchFloor || 60),
-      Math.min(sampleRate, 2 * (cpps.maximumFrequency ?? 5000)));
+    includeResampledWindow(3 / (cpps.pitchFloor || 60)
+      + 0.5 * Math.max(0, cpps.timeAveragingWindow ?? 0.02) + (cpps.timeStep ?? 0.002),
+      2 * (cpps.maximumFrequency ?? 5000));
   }
   for (const opt of [options.melSpectrogram, options.barkSpectrogram, options.mfcc]) {
     if (opt) seconds = Math.max(seconds, opt === true ? 0.015 : opt.windowLength ?? 0.015);
@@ -561,6 +706,7 @@ export function analyzeAudioChunkSlice(
   sampleRate: number,
   descriptor: AudioChunkDescriptor,
   options: LongAudioAnalysisOptions = {},
+  prepared: PreparedRate[] = [],
 ): AudioChunkAnalysisResult {
   engine.writeSamples(slice);
 
@@ -615,49 +761,32 @@ export function analyzeAudioChunkSlice(
   if (vrOpts) {
     // Voice breaks use a fixed 1.25 factor, independent of the jitter filter.
     out.voiceBreakPeriod = 1.25 / (vrOpts.pitchFloor || 75);
-    out.voiceReport = trimVoiceReport(
-      engine.analyzeActiveVoiceReport(sampleRate, vrOpts),
-      offset,
-      descriptor.coreStartTime,
-      descriptor.coreEndTime,
-      isLast,
-      out.voiceBreakPeriod,
-    );
+    const { coreStartTime: start, coreEndTime: end } = descriptor;
+    if (typeof engine.exports.analyze_voice_chunk_json === 'function') {
+      const core = engine.analyzeVoiceCore(sampleRate, vrOpts, start - offset, end - offset);
+      out.voiceTotals = core.totals;
+      const pulses: number[] = [];
+      let previous: number | undefined;
+      for (const p of core.pulses) {
+        const t = p + offset;
+        if (inCoreWindow(t, start, end, isLast)) {
+          if (!pulses.length && previous !== undefined) out.firstPulsePeriod = p - previous;
+          pulses.push(t);
+        }
+        previous = p;
+      }
+      out.voiceReport = summarizeVoice([core.totals], pulses, start, end, out.voiceBreakPeriod);
+    } else {
+      out.voiceReport = trimVoiceReport(engine.analyzeActiveVoiceReport(sampleRate, vrOpts),
+        offset, start, end, isLast, out.voiceBreakPeriod);
+    }
   }
 
-  // Formants + CPPS share resampled & pre-emphasized signal when cutoffs match.
-  const formantOpts = resolveOpt<FormantOptions>(options.formants, true);
-  if (formantOpts) {
-    out.formants = trimFormants(
-      engine.analyzeActiveFormants(sampleRate, formantOpts),
-      offset,
-      descriptor.coreStartTime,
-      descriptor.coreEndTime,
-      isLast,
-    );
-  }
-
-  const cppsOpts = resolveOpt<CppsOptions>(options.cpps, false);
-  // Trim at native resolution first. A per-slice cap would give the
-  // short final slice a different stride and would average in overlap.
   const total = descriptor.totalSamples ?? slice.length;
   const recordSize = options.retainChunks === false && options.mergeResults !== false;
   function nativeOptions<T extends { maxTimeColumns?: number }>(opts: T) {
     return descriptor.totalChunks === 1 ? opts : { ...opts, maxTimeColumns: 0 };
   }
-  if (cppsOpts) {
-    const raw = engine.analyzeActiveCpps(sampleRate, nativeOptions(cppsOpts));
-    const rate = Math.min(sampleRate, 2 * (cppsOpts.maximumFrequency ?? 5000));
-    const window = 2 * Math.floor((6 / (cppsOpts.pitchFloor ?? 60)) * rate / 2);
-    out.cpps = {
-      cppsDb: raw.cppsDb,
-      cepstrogram: raw.cepstrogram
-        ? trimMatrix(raw.cepstrogram, 'cepstrogram', descriptor, out,
-            cppsOpts.maxTimeColumns, Math.round(total * (rate / sampleRate)) / rate, window / rate, recordSize)
-        : null,
-    };
-  }
-
   const sgOpts = resolveOpt<SpectrogramOptions>(options.spectrogram, false);
   if (sgOpts) {
     out.spectrogram = trimMatrix(
@@ -695,9 +824,9 @@ export function analyzeAudioChunkSlice(
     const fb = key === 'melSpectrogram'
       ? engine.analyzeActiveMelSpectrogram(sampleRate, native)
       : engine.analyzeActiveBarkSpectrogram(sampleRate, native);
-    const window = 2 * Math.floor((opts.windowLength ?? 0.015) * sampleRate);
+    const window = 2 * (opts.windowLength ?? 0.015);
     out[key] = trimMatrix(fb, key, descriptor, out, opts.maxTimeColumns,
-      total * (1 / sampleRate), window * (1 / sampleRate), recordSize);
+      total * (1 / sampleRate), window, recordSize);
   }
   if (mfccOpts) {
     out.mfcc = trimMfcc(
@@ -709,13 +838,51 @@ export function analyzeAudioChunkSlice(
     );
   }
 
+  // Analyze on a shared target grid if a whole-recording lowpass is
+  // available. The padded sample preceding each core supplies pre-emphasis.
+  let activeRate = sampleRate;
+  function selectRate(target: number) {
+    const input = prepared.find(p => p.rate === target);
+    const rate = input?.rate ?? sampleRate;
+    if (rate !== activeRate) {
+      engine.writeSamples(input?.samples ?? slice);
+      if (input) engine.exports.begin_resampled_chunk(rate, offset, total / sampleRate);
+      else engine.exports.begin_chunk(rate, offset, total / sampleRate);
+      activeRate = rate;
+    }
+    return rate;
+  }
+  const formantOpts = resolveOpt<FormantOptions>(options.formants, true);
+  if (formantOpts) {
+    const rate = selectRate(2 * (formantOpts.maxFormantFreq ?? 5500));
+    out.formants = trimFormants(
+      engine.analyzeActiveFormants(rate, formantOpts), offset, out.startTime, out.endTime, isLast,
+    );
+  }
+  const cppsOpts = resolveOpt<CppsOptions>(options.cpps, false);
+  if (cppsOpts) {
+    const core: { start: number; end: number; count?: number } = {
+      start: out.startTime - offset, end: out.endTime - offset,
+    };
+    const rate = 2 * (cppsOpts.maximumFrequency ?? 5000);
+    const raw = engine.analyzeActiveCpps(selectRate(rate), nativeOptions(cppsOpts), core);
+    if (core.count !== undefined) out.cppCount = core.count;
+    const window = 6 / (cppsOpts.pitchFloor ?? 60);
+    out.cpps = {
+      cppsDb: raw.cppsDb,
+      cepstrogram: raw.cepstrogram
+        ? trimMatrix(raw.cepstrogram, 'cepstrogram', descriptor, out,
+            cppsOpts.maxTimeColumns, Math.round((total / sampleRate) * rate) * (1 / rate), window, recordSize)
+        : null,
+    };
+  }
   const spectralOpts = resolveOpt<SpectralOptions>(options.spectral, false);
   if (spectralOpts) {
     // A spectrum is for the entire input buffer. Exclude tracking margins
     // before the FFT so overlap cannot double-count a loud transient.
     const start = descriptor.coreStartSample - descriptor.sliceStartSample;
     const end = descriptor.coreEndSample - descriptor.sliceStartSample;
-    if (start !== 0 || end !== slice.length) {
+    if (activeRate !== sampleRate || start !== 0 || end !== slice.length) {
       engine.writeSamples(sliceSamples(slice, start, end));
     }
     out.spectral = engine.analyzeActiveSpectral(sampleRate, spectralOpts);
@@ -734,6 +901,7 @@ export function analyzeAudioChunk(
   sampleRate: number,
   descriptor: AudioChunkDescriptor,
   options: LongAudioAnalysisOptions = {},
+  rates: PreparedRate[] = [],
 ): AudioChunkAnalysisResult {
   const slice = sliceSamples(
     samples,
@@ -742,7 +910,7 @@ export function analyzeAudioChunk(
   );
   return analyzeAudioChunkSlice(engine, slice, sampleRate, {
     ...descriptor, totalSamples: samples.length,
-  }, options);
+  }, options, sliceRates(rates, descriptor));
 }
 
 /**
@@ -843,10 +1011,13 @@ export function mergeChunkAnalyses(
   if (chunks.some((c) => c.cpps !== undefined)) {
     let dbSum = 0;
     let dbWeight = 0;
+    // Never mix seconds with frame counts when joining saved chunks
+    // from both old and new engines.
+    const useCounts = chunks.every(c => !c.cpps || c.cppCount !== undefined);
     for (const c of chunks) {
       if (!c.cpps) continue;
       if (c.cpps.cppsDb !== null && Number.isFinite(c.cpps.cppsDb)) {
-        const w = Math.max(c.duration, 1e-6);
+        const w = useCounts ? c.cppCount! : Math.max(c.duration, 1e-6);
         dbSum += c.cpps.cppsDb * w;
         dbWeight += w;
       }
@@ -857,57 +1028,8 @@ export function mergeChunkAnalyses(
     };
   }
 
-  if (chunks.some((c) => c.voiceReport !== undefined)) {
-    const weightedAvg = (
-      pickVal: (vr: VoiceReport) => number | null,
-    ): number | null => {
-      let sum = 0;
-      let wSum = 0;
-      for (const c of chunks) {
-        if (!c.voiceReport) continue;
-        const v = pickVal(c.voiceReport);
-        if (v !== null && Number.isFinite(v)) {
-          const w = Math.max(c.duration, 1e-6);
-          sum += v * w;
-          wSum += w;
-        }
-      }
-      return wSum > 0 ? sum / wSum : null;
-    };
-    const pulses: number[] = [];
-    let unvoicedSum = 0;
-    let unvoicedWeight = 0;
-    const period = chunks.find(c => c.voiceBreakPeriod !== undefined)?.voiceBreakPeriod ?? 1.25 / 75;
-    for (const c of chunks) {
-      if (!c.voiceReport) continue;
-      for (const pulse of c.voiceReport.pulses) pulses.push(pulse);
-      const w = Math.max(c.duration, 1e-6);
-      unvoicedSum += c.voiceReport.fractionLocallyUnvoiced * w;
-      unvoicedWeight += w;
-    }
-    result.voiceReport = {
-      pulses,
-      meanPitchHz: weightedAvg((v) => v.meanPitchHz),
-      meanHnrDb: weightedAvg((v) => v.meanHnrDb),
-      fractionLocallyUnvoiced:
-        unvoicedWeight > 0 ? unvoicedSum / unvoicedWeight : 0,
-      ...voiceBreaks(pulses, 0, totalDuration, period),
-      jitter: {
-        localRel: weightedAvg((v) => v.jitter.localRel),
-        localAbs: weightedAvg((v) => v.jitter.localAbs),
-        rap: weightedAvg((v) => v.jitter.rap),
-        ppq5: weightedAvg((v) => v.jitter.ppq5),
-        ddp: weightedAvg((v) => v.jitter.ddp),
-      },
-      shimmer: {
-        localRel: weightedAvg((v) => v.shimmer.localRel),
-        localDb: weightedAvg((v) => v.shimmer.localDb),
-        apq3: weightedAvg((v) => v.shimmer.apq3),
-        apq5: weightedAvg((v) => v.shimmer.apq5),
-        apq11: weightedAvg((v) => v.shimmer.apq11),
-        dda: weightedAvg((v) => v.shimmer.dda),
-      },
-    };
+  if (chunks.some(c => c.voiceReport)) {
+    result.voiceReport = mergeVoiceReports(chunks, totalDuration);
   }
 
   if (chunks.some((c) => c.spectral !== undefined)) {
@@ -976,6 +1098,8 @@ export async function* streamLongAudio(
   const totalDurationSeconds = sampleRate > 0 ? totalSamples / sampleRate : 0;
   const tStart = performance.now();
 
+  const rates = engine.prepareChunkRates(samples, sampleRate,
+    chunkRates(totalSamples, sampleRate, options, descriptors.length));
   for (const desc of descriptors) {
     if (options.signal?.aborted) {
       throw createAbortError();
@@ -986,6 +1110,7 @@ export async function* streamLongAudio(
       sampleRate,
       desc,
       options,
+      rates,
     );
     const processedSamples = desc.coreEndSample;
     const processedDurationSeconds =

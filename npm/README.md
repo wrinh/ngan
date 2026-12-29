@@ -63,7 +63,7 @@ const combined = await pool.analyze(samples, sampleRate, {
   harmonicity: { minPitch: 75 },
   voiceReport: { pitchFloor: 75, pitchCeiling: 600 }, // reuses pitch & HNR
   formants: { maxFormantFreq: 5000 },
-  cpps: { maximumFrequency: 5000 }, // shares sinc_resample + pre-emphasis with formants
+  cpps: { maximumFrequency: 5000 }, // shares resampling + pre-emphasis with formants
   melSpectrogram: true,
   barkSpectrogram: true, // shares single STFT pass with Mel
   mfcc: { numberOfCoefficients: 12 }, // reuses MelSpectrogram
@@ -120,12 +120,14 @@ If you supply `wasmSource`, update the WASM binary together with the SDK. The `b
 - By default, `analyzeLongAudio` returns both `chunks` and the merged tiers. Set `retainChunks: false` to write each matrix directly into the merged output and return `chunks: []`. `totalChunks`, `onChunk` and `onProgress` still work. Avoid saving chunk references in your callback to let their matrices be collected. With `mergeResults: false` the SDK always returns the chunks.
 - Frame times follow the symmetric Praat grid for the whole recording. The SDK extends `overlapDurationSeconds` when a window or resampling filter needs more samples. Each frame belongs to one chunk.
 - `maxTimeColumns` limits the entire spectrogram, Mel/Bark spectrogram or power cepstrogram. A column can span several chunks. For streaming, pass the complete chunks in order to `mergeChunkAnalyses(chunks, sampleRate, durationSeconds)` to finish partial columns using their `columnEdges` sums. All averages use linear power.
+- Keep `voiceTotals`, `firstPulsePeriod` and `cppCount` when merging saved chunks. Pitch and HNR use their own valid frame counts. Jitter and shimmer pool eligible observations before normalization. CPPS weights native frames before the column cap. Older binaries and saved chunks without counts fall back to duration weighting.
+- For Burg and CPPS, inputs up to 1,046,576 samples share whole-recording downsampling per target rate. Longer recordings use an FFT per padded slice to bound memory. Slice-local filtering and pulse tracking can cause differences from a single pass.
 - The merged voice report counts breaks between consecutive pulses, including gaps across chunks. The spectral centroid uses the integrated FFT weights from each core, excluding overlap. Separate FFTs can give slightly different results from one full-length FFT.
 
 ## CPPS, MFCC, Mel/Bark Spectrograms, Voice Report & TD-PSOLA
 
 ```ts
-// PowerCepstrogram + Smoothed Cepstral Peak Prominence (CPPS)
+// Praat 7 defaults. Use { fitMethod: 'least_squares' } for a faster linear fit.
 const { cppsDb } = ngan.analyzeCpps(samples, sampleRate);
 
 // Mel / Bark filter-bank spectrograms and MFCC
@@ -151,6 +153,10 @@ const manipulated = ngan.manipulatePsola(samples, sampleRate, {
 });
 ```
 
+Praat 7 CPPS defaults to `fitMethod: 'robust_slow'` (Theil–Sen), `lineType: 'exponential_decay'`, a 1–50 ms fit range and parabolic peak interpolation. The SDK uses deterministic slope selection. Native Praat 7.0 results can vary on repeated full-range fits. Use `'robust'` for Siegel or `'least_squares'` for OLS. For comparisons, match the fit, smoothing windows and tilt subtraction in both tools.
+
+MFCC now uses Praat's Mel filter bank and unnormalized DCT-II. Shimmer uses pulse-centred Hann-weighted RMS amplitudes. Recompute features saved by v0.5.0 or earlier before comparing values.
+
 ## Real-Time Microphone Streaming (`AudioWorklet` + Ring Buffer)
 
 ```ts
@@ -175,7 +181,13 @@ await mic.stop();
 
 Sessions created with `createNgan()` or `loadNganWasm()` reuse the compiled module, each with its own WASM instance, audio history and analysis buffers. For a manually instantiated WASM module, use one active session per instance.
 
-## Browser Performance (Microsoft Edge 159, V8 WasmGC + SIMD)
+## Browser tests
+
+From the repository root, build the SDK, install the test browsers with `node npm/node_modules/playwright/cli.js install chromium firefox webkit`, then run `npm --prefix npm run test:browser`. Set `NGAN_BROWSER` to one engine name for a single run. Tests serve local build outputs on loopback and exercise WASM, Worker Pool, decoding and AudioWorklet. Windows WebKit builds without Web Audio skip the two audio tests. Linux CI requires them.
+
+For repeatable Node/WASM timings, run `npm --prefix npm run bench` after building. To interleave a second build, append `-- /absolute/path/to/previous/dist/index.js`. Both builds analyze the same five-second synthetic waveform. The default CPPS and Burg algorithms changed after v0.5.0, so compare matching algorithms when assessing optimization work. Browser tests also report warm combined timings on the 512 ms reference clip.
+
+## Historical v0.5.0 browser performance (Microsoft Edge 159, V8 WasmGC + SIMD)
 
 Measured for v0.5.0 on 5.0 s / 16 kHz mono speech (`speech_5s.wav`, `ngan.wasm` = `223.77 KiB` vs `praat-wasm` = `23.52 MiB`, **107.6× smaller**), with **13/13** end-to-end browser verification checks passing (including all 7 frozen Praat 6.1.38 fixture parity tests, Web Audio `decodeAudio()`, `AudioWorkletProcessor`, isolated concurrent stream sessions, Worker Pool chunk alignment, and `retainChunks: false`):
 

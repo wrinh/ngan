@@ -1,4 +1,4 @@
-// Generated file, DON'T EDIT IT
+// Generated using `moon info`, DON'T EDIT IT
 package "wrinh/ngan/web"
 
 // Values
@@ -11,6 +11,8 @@ pub fn analysis_cache_misses() -> Int32
 pub fn analyze_cepstrogram_cpps_json(Double, Double, Double, Double, Double, Int32, Double, Double, Double, Double, Int32, Int32) -> String
 
 pub fn analyze_cepstrogram_cpps_meta_json(Double, Double, Double, Double, Double, Int32, Double, Double, Double, Double, Int32, Int32) -> String
+
+pub fn analyze_cepstrogram_cpps_v2_meta_json(Double, Double, Double, Double, Double, Int32, Double, Double, Double, Double, Int32, Int32, Double, Double, Int32, Int32, Int32, Double, Double) -> String
 
 pub fn analyze_csv(String, Double) -> String
 
@@ -52,6 +54,8 @@ pub fn analyze_spectrogram_meta_json(Double, Double, Double, Double, Double, Int
 
 pub fn analyze_textgrid_json(Double, String, String, Double, Double, Double, Int32, Double, Int32) -> String
 
+pub fn analyze_voice_chunk_json(Double, Double, Double, Double, Double, Int32, Double, Double) -> String
+
 pub fn analyze_voice_report_flat_json(Double, Double, Double, Double, Double, Int32) -> String
 
 pub fn analyze_voice_report_json(Double, Double, Double, Double, Double) -> String
@@ -59,6 +63,8 @@ pub fn analyze_voice_report_json(Double, Double, Double, Double, Double) -> Stri
 pub fn analyze_voice_report_v2_json(Double, Double, Double, Double, Double, Int32) -> String
 
 pub fn begin_chunk(Double, Double, Double) -> Unit
+
+pub fn begin_resampled_chunk(Double, Double, Double) -> Unit
 
 pub fn clear_analysis_cache() -> Unit
 
@@ -89,6 +95,8 @@ pub fn out_matrix_len() -> Int32
 pub fn out_samples_len() -> Int32
 
 pub fn prepare_mel_and_bark(Double, Double, Double, Double, Double, Double, Double, Double, Double) -> Unit
+
+pub fn resample_for_chunks(Double, Double) -> Unit
 
 pub fn ring_analyze_frame_json(Double, Int32, Double, Double, Double, Int32, Double) -> String
 

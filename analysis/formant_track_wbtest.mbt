@@ -34,14 +34,16 @@ test "track_formants suppresses spurious low-frequency jumps" {
 
 ///|
 test "track_formants handles silent boundary frames and Burg vowel" {
-  let fs = 16000.0
-  let v = make_vowel(fs, 500.0, 1500.0, 100.0, 8000, 0.4)
+  let fs = 11000.0
+  let v = make_vowel(fs, 500.0, 1500.0, 100.0, 5500, 0.4)
   // Pad with leading and trailing silence so empty frames exercise split runs.
-  let x : FixedArray[Double] = FixedArray::make(12000, 0.0)
-  for i in 0..<8000 {
-    x[2000 + i] = v[i]
+  let x : FixedArray[Double] = FixedArray::make(8250, 0.0)
+  for i in 0..<5500 {
+    x[1375 + i] = v[i]
   }
-  let raw = formants(x, sample_rate=fs)
+  // Keep the silence exactly zero. A Fourier low-pass before downsampling
+  // would spread the vowel's onset into the frames used to test empty runs.
+  let raw = formants(x, sample_rate=fs, max_formant_freq=fs / 2.0)
   let tracked = track_formants(raw, num_tracks=2)
   assert_eq(tracked.frames.length(), raw.frames.length())
   let mut empty_kept = 0

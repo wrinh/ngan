@@ -44,6 +44,7 @@ import type {
   TextGridAnalysisOptions,
   VoiceReport,
   VoiceReportOptions,
+  VoiceTotals,
 } from './types.js';
 
 export * from './types.js';
@@ -740,6 +741,27 @@ export class NganEngine {
     );
   }
 
+  /** @internal Share the recording-wide FFT cutoff across worker slices. */
+  prepareChunkRates(samples: SampleArray, sampleRate: number, rates: number[]) {
+    if (!rates.length || typeof this.exports.resample_for_chunks !== 'function' ||
+        typeof this.exports.begin_resampled_chunk !== 'function' || !this.hasMatrixReadout()) return [];
+    this.writeSamples(samples);
+    return rates.map(rate => {
+      this.exports.resample_for_chunks(sampleRate, rate);
+      return { rate, samples: this.readOutMatrixF64() };
+    });
+  }
+
+  /** @internal Read core totals while keeping the padded pulses available to the tracker. */
+  analyzeVoiceCore(sampleRate: number, opts: VoiceReportOptions, start: number, end: number) {
+    const totals = JSON.parse(this.exports.analyze_voice_chunk_json(
+      sampleRate, opts.pitchFloor ?? 75, opts.pitchCeiling ?? 600,
+      opts.maxPeriodFactor ?? 1.3, opts.maxAmplitudeFactor ?? 1.6,
+      opts.useFilteredAc ? 1 : 0, start, end,
+    )) as VoiceTotals;
+    return { totals, pulses: this.readOutMatrixF64() };
+  }
+
   /** Praat glottal pulse, jitter, shimmer, voice breaks, and mean HNR voice report on the active WASM sample buffer. */
   analyzeActiveVoiceReport(
     sampleRate: number,
@@ -815,6 +837,7 @@ export class NganEngine {
   analyzeActiveCpps(
     sampleRate: number,
     options: CppsOptions = {},
+    core?: { start: number; end: number; count?: number },
   ): CppsAnalysis {
     const pitchFloor = options.pitchFloor ?? 60.0;
     const timeStep = options.timeStep ?? 0.002;
@@ -822,8 +845,8 @@ export class NganEngine {
     const preEmphasisFrom = options.preEmphasisFrom ?? 50.0;
     const subtractTiltBeforeSmoothing =
       options.subtractTiltBeforeSmoothing === false ? 0 : 1;
-    const timeAveragingWindow = options.timeAveragingWindow ?? 0.01;
-    const quefrencyAveragingWindow = options.quefrencyAveragingWindow ?? 0.001;
+    const timeAveragingWindow = options.timeAveragingWindow ?? 0.02;
+    const quefrencyAveragingWindow = options.quefrencyAveragingWindow ?? 0.0005;
     const peakSearchPitchFloor = options.peakSearchPitchFloor ?? 60.0;
     const peakSearchPitchCeiling = options.peakSearchPitchCeiling ?? 330.0;
     const includeCepstrogram = options.includeCepstrogram ? 1 : 0;
@@ -832,7 +855,7 @@ export class NganEngine {
       typeof this.exports.analyze_cepstrogram_cpps_meta_json === 'function' &&
       this.hasMatrixReadout()
     ) {
-      const metaJson = this.exports.analyze_cepstrogram_cpps_meta_json(
+      const args = [
         sampleRate,
         pitchFloor,
         timeStep,
@@ -845,11 +868,20 @@ export class NganEngine {
         peakSearchPitchCeiling,
         includeCepstrogram,
         maxTimeColumns,
-      );
+      ] as const;
+      const v2 = this.exports.analyze_cepstrogram_cpps_v2_meta_json;
+      const metaJson = typeof v2 === 'function'
+        ? v2(...args, options.tiltLineQuefrencyMin ?? 0.001, options.tiltLineQuefrencyMax ?? 0.05,
+          options.lineType === 'straight' ? 0 : 1,
+          options.fitMethod === 'least_squares' ? 1 : options.fitMethod === 'robust' ? 2 : 0,
+          options.interpolation === 'none' ? 1 : 0, core?.start ?? 0, core?.end ?? 0)
+        : this.exports.analyze_cepstrogram_cpps_meta_json(...args);
       const parsed = JSON.parse(metaJson) as {
+        cppCount?: number;
         cppsDb: number | null;
         cepstrogram: Omit<NonNullable<CppsAnalysis['cepstrogram']>, 'power'> | null;
       };
+      if (core) core.count = parsed.cppCount;
       return {
         cppsDb: parsed.cppsDb,
         cepstrogram: parsed.cepstrogram
@@ -1256,7 +1288,7 @@ export class NganEngine {
       out.voiceReport = this.analyzeActiveVoiceReport(sampleRate, vrOpts);
     }
 
-    // Resampled + pre-emphasized group: formants <-> cpps share sinc_resample + pre-emphasis.
+    // Resampled + pre-emphasized group: formants <-> cpps share resampling + pre-emphasis.
     const formantOpts = pick<FormantOptions>(options.formants);
     if (formantOpts) {
       out.formants = this.analyzeActiveFormants(sampleRate, formantOpts);

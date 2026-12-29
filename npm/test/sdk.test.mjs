@@ -260,6 +260,7 @@ test('analyzeHarmonicity, analyzeSpectrogram, analyzeVoiceReport, analyzeSpectra
   const legacyExports = { ...engine.exports };
   delete legacyExports.analyze_spectrogram_meta_json;
   delete legacyExports.analyze_cepstrogram_cpps_meta_json;
+  delete legacyExports.analyze_cepstrogram_cpps_v2_meta_json;
   delete legacyExports.analyze_filterbank_spectrogram_meta_json;
   delete legacyExports.out_matrix_len;
   delete legacyExports.get_out_matrix;
@@ -674,6 +675,70 @@ test('a voice break crossing a chunk boundary is counted once, regardless of pad
   });
   assert.equal(silent.voiceReport.numberOfVoiceBreaks, 0);
   assert.equal(silent.voiceReport.degreeOfVoiceBreaks, 1);
+  assert.equal(silent.voiceReport.fractionLocallyUnvoiced, 1);
+  assert.equal(silent.voiceReport.meanPitchHz, null);
+  assert.equal(silent.voiceReport.meanHnrDb, null);
+  for (const group of ['jitter', 'shimmer'])
+    for (const value of Object.values(silent.voiceReport[group])) assert.equal(value, null);
+});
+
+test('voice statistics use eligible core observations despite unequal voicing and overlap', async () => {
+  const engine = await enginePromise;
+  const fs = 16000;
+  // Equal chunk lengths, but the first has four times as much voiced audio.
+  // Duration weighting would give about 225 Hz instead of 180 Hz.
+  const samples = Float64Array.from({ length: 4*fs }, (_, i) => {
+    const t = i/fs;
+    return 0.4*Math.sin(2*Math.PI*t*(t < 2 ? 150 : t >= 3.5 ? 300 : 0));
+  });
+  const ref = engine.analyzeVoiceReport(samples, fs);
+  assert.ok(Math.abs(ref.meanPitchHz - 180) < 1);
+  const check = report => {
+    assert.equal(report.pulses.length, ref.pulses.length);
+    assert.equal(report.numberOfVoiceBreaks, ref.numberOfVoiceBreaks);
+    for (const key of ['meanPitchHz', 'meanHnrDb', 'fractionLocallyUnvoiced', 'degreeOfVoiceBreaks']) {
+      assert.ok(Number.isFinite(report[key]) && Math.abs(report[key] - ref[key]) < 1e-9, key);
+    }
+    for (const group of ['jitter', 'shimmer']) {
+      for (const [key, expected] of Object.entries(ref[group])) {
+        const value = report[group][key];
+        assert.ok(Number.isFinite(value) && Math.abs(value - expected) < 1e-10, group + '.' + key);
+      }
+    }
+  };
+  for (const overlapDurationSeconds of [0, 0.1, 0.5]) {
+    // Voice Report has its own AC pitch cache, even when callers request CC.
+    const opts = { ...chunkOptions, chunkDurationSeconds: 2, overlapDurationSeconds,
+      voiceReport: true, pitch: overlapDurationSeconds ? false : { method: 'cc' },
+      retainChunks: overlapDurationSeconds !== 0.5 };
+    const result = await engine.analyzeLongAudio(samples, fs, opts);
+    check(result.voiceReport);
+    if (opts.retainChunks) {
+      const [a, b] = result.chunks;
+      assert.ok(a.voiceTotals.pitch[1] > 3*b.voiceTotals.pitch[1]);
+      check(mergeChunkAnalyses(structuredClone(result.chunks), fs, 4).voiceReport);
+    } else {
+      assert.deepEqual(result.chunks, []);
+    }
+  }
+});
+
+test('shimmer omits one final amplitude even across a completely silent chunk', async () => {
+  const engine = await enginePromise;
+  const fs = 16000;
+  const samples = Float64Array.from({ length: 3*fs }, (_, i) => {
+    const t = i/fs;
+    const amplitude = t < 0.64 ? 0.12 : t > 2.25 ? 0.4 : 0;
+    return amplitude * (1 + 0.1*Math.sin(t*55)) * Math.sin(2*Math.PI*200*t);
+  });
+  const { shimmer } = engine.analyzeVoiceReport(samples, fs);
+  const { voiceReport, chunks } = await engine.analyzeLongAudio(samples, fs, {
+    ...chunkOptions, voiceReport: true, overlapDurationSeconds: 0,
+  });
+  assert.equal(chunks[1].voiceReport.shimmer.localRel, null);
+  for (const [key, value] of Object.entries(shimmer)) {
+    assert.ok(Math.abs(voiceReport.shimmer[key] - value) < 1e-10, key);
+  }
 });
 
 test('chunked frames use the same symmetric grid as a single analysis', async () => {
@@ -705,6 +770,11 @@ test('chunked frames use the same symmetric grid as a single analysis', async ()
     assert.equal(actual[key].dt, ref[key].dt);
     for (const [i, frame] of actual[key].frames.entries()) {
       assert.ok(Math.abs(frame.time - ref[key].frames[i].time) < 1e-9, `${key} ${i}`);
+      if (key === 'formants') assert.deepEqual(frame.formants, ref[key].frames[i].formants);
+      if (key === 'mfcc') {
+        assert.deepEqual(frame.coeffs, ref[key].frames[i].coeffs);
+        assert.equal(frame.c0, ref[key].frames[i].c0);
+      }
     }
   }
 });
@@ -762,6 +832,22 @@ test('time caps use one stride and average linear power across chunk boundaries'
   }
 });
 
+test('CPPS keeps both endpoint frames on native and rounded resampling grids', async () => {
+  const engine = await enginePromise;
+  for (const fs of [10000, 44100, 48000]) {
+    const samples = Float64Array.from({ length: Math.round(0.496 * fs) },
+      (_, i) => Math.sin(0.08*i) + 0.05*Math.sin(i*i));
+    const cpps = { fitMethod: 'least_squares', includeCepstrogram: true };
+    const full = engine.analyzeCpps(samples, fs, cpps);
+    const result = await engine.analyzeLongAudio(samples, fs, {
+      ...chunkOptions, cpps, chunkDurationSeconds: 0.159, overlapDurationSeconds: 0,
+    });
+    assert.equal(result.chunks.reduce((n, c) => n + c.cppCount, 0), full.cepstrogram.numberOfTimeFrames);
+    assertMatrixMatches(result.cpps.cepstrogram, full.cepstrogram);
+    assert.ok(Math.abs(result.cpps.cppsDb - full.cppsDb) < 1e-8);
+  }
+});
+
 test('worker chunks preserve capped Mel, Bark and cepstral matrices on a short last chunk', async () => {
   const engine = await enginePromise;
   const pool = await createNganWorkerPool({ poolSize: 2 });
@@ -780,6 +866,10 @@ test('worker chunks preserve capped Mel, Bark and cepstral matrices on a short l
       assertMatrixMatches(actual[key], ref[key]);
     }
     assertMatrixMatches(actual.cpps.cepstrogram, ref.cpps.cepstrogram);
+    assert.ok(actual.cpps.cepstrogram.power.every(v => Number.isFinite(v) && v >= 0));
+    assert.ok(Number.isFinite(actual.cpps.cppsDb));
+    assert.ok(Math.abs(actual.cpps.cppsDb - ref.cpps.cppsDb) < 1e-8);
+    assert.ok(actual.chunks.reduce((n, c) => n + c.cppCount, 0) > cap.maxTimeColumns);
   } finally {
     await pool.terminate();
   }
@@ -935,7 +1025,7 @@ test('NganEngine.analyze reuses intermediate results for pitch+harmonicity+voice
   assert.deepEqual(voiceBundle.harmonicity, refHnr);
   assert.deepEqual(voiceBundle.voiceReport, refVr);
 
-  // 2) formants + cpps (matching 5000 Hz cutoff -> shared sinc_resample + pre-emphasis)
+  // 2) formants + cpps (matching 5000 Hz cutoff -> shared resampling + pre-emphasis)
   const formantCpps = engine.analyze(vowel, fs, {
     formants: { maxFormantFreq: 5000, preEmphasisFrom: 50 },
     cpps: { maximumFrequency: 5000, preEmphasisFrom: 50 },

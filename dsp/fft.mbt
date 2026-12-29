@@ -166,7 +166,11 @@ fn build_v128_bitrev(
 /// Stage-contiguous radix-4 twiddle table `[w1r, w1i, w2r, w2i, w3r, w3i, ...]`
 /// covering `k in 1..<q` for each radix-4 stage starting after `len = 4` (even
 /// `bits`) or `len = 8` (odd `bits`).
-fn build_tw_r4(n : Int32, bits : Int32) -> FixedArray[Double] {
+fn build_tw_r4(
+  n : Int32,
+  bits : Int32,
+  unpack : (FixedArray[Double], FixedArray[Double])?,
+) -> FixedArray[Double] {
   let quarter_n = n / 4
   let start_q = if (bits & 1) == 1 { 8 } else { 4 }
   let mut total_k = 0
@@ -180,6 +184,29 @@ fn build_tw_r4(n : Int32, bits : Int32) -> FixedArray[Double] {
   q = start_q
   while q <= quarter_n {
     let step4 = 4 * q
+    // A real transform already has every first-quadrant twiddle for its
+    // half-size FFT. Reuse them at power-of-two strides, retaining direct
+    // evaluation for other quadrants so the rounding is unchanged.
+    if unpack is Some((c, s)) {
+      let stride = (c.length() - 1) / q
+      for k in 1..<q {
+        let p = k * stride
+        tw_r4[off] = c[p]
+        tw_r4[off + 1] = s[p]
+        for branch in 2..<=3 {
+          let (re, im) = if branch * k <= q {
+            (c[branch * p], s[branch * p])
+          } else {
+            exact_twiddle(branch * k, step4)
+          }
+          tw_r4[off + 2 * branch - 2] = re
+          tw_r4[off + 2 * branch - 1] = im
+        }
+        off += 6
+      }
+      q *= 4
+      continue
+    }
     for k in 1..<q {
       let (w1r, w1i) = exact_twiddle(k, step4)
       let (w2r, w2i) = exact_twiddle(2 * k, step4)
@@ -200,7 +227,11 @@ fn build_tw_r4(n : Int32, bits : Int32) -> FixedArray[Double] {
 ///|
 /// Stage-contiguous SoA 2-wide V128 radix-4 twiddle table covering `k = 2j, 2j+1`
 /// for `j in 0..<q/2` (including `k = 0` with `W = (1, 0)` to avoid branch/peeling).
-fn build_tw_r4_v128(n : Int32, bits : Int32) -> FixedArray[V128] {
+fn build_tw_r4_v128(
+  n : Int32,
+  bits : Int32,
+  scalar : FixedArray[Double],
+) -> FixedArray[V128] {
   let quarter_n = n / 4
   let start_q = if (bits & 1) == 1 { 8 } else { 4 }
   let mut total_pairs = 0
@@ -211,26 +242,32 @@ fn build_tw_r4_v128(n : Int32, bits : Int32) -> FixedArray[V128] {
   }
   let zero = @simd.f64x2_splat(0.0)
   let tw_v : FixedArray[V128] = FixedArray::make(6 * total_pairs, zero)
+  // Repack the scalar table. Only k = 0 is missing from each stage.
+  // This preserves the exact twiddle bits and halves plan setup trig calls.
   let mut off = 0
+  let mut src = 0
   q = start_q
   while q <= quarter_n {
-    let step4 = 4 * q
-    let qh = q / 2
-    for j in 0..<qh {
-      let k0 = 2 * j
-      let k1 = k0 + 1
-      let (w1r0, w1i0) = exact_twiddle(k0, step4)
-      let (w1r1, w1i1) = exact_twiddle(k1, step4)
-      let (w2r0, w2i0) = exact_twiddle(2 * k0, step4)
-      let (w2r1, w2i1) = exact_twiddle(2 * k1, step4)
-      let (w3r0, w3i0) = exact_twiddle(3 * k0, step4)
-      let (w3r1, w3i1) = exact_twiddle(3 * k1, step4)
-      tw_v[off] = f64x2_pair(w1r0, w1r1)
-      tw_v[off + 1] = f64x2_pair(w1i0, w1i1)
-      tw_v[off + 2] = f64x2_pair(w2r0, w2r1)
-      tw_v[off + 3] = f64x2_pair(w2i0, w2i1)
-      tw_v[off + 4] = f64x2_pair(w3r0, w3r1)
-      tw_v[off + 5] = f64x2_pair(w3i0, w3i1)
+    for lane in 0..<6 {
+      tw_v[off + lane] = f64x2_pair(
+        if lane % 2 == 0 {
+          1.0
+        } else {
+          0.0
+        },
+        scalar[src + lane],
+      )
+    }
+    src += 6
+    off += 6
+    for _ in 1..<(q / 2) {
+      for lane in 0..<6 {
+        tw_v[off + lane] = f64x2_pair(
+          scalar[src + lane],
+          scalar[src + lane + 6],
+        )
+      }
+      src += 12
       off += 6
     }
     q *= 4
@@ -274,15 +311,19 @@ fn build_unpack_twiddles_v128(
 }
 
 ///|
-fn FftPlan::new_internal(n : Int32, with_half : Bool) -> FftPlan {
+fn FftPlan::new_internal(
+  n : Int32,
+  with_half : Bool,
+  unpack? : (FixedArray[Double], FixedArray[Double]),
+) -> FftPlan {
   if n < 2 || n > 1073741824 || (n & (n - 1)) != 0 {
     abort("FftPlan::new: size must be a power of two in [2, 2^30], got \{n}")
   }
   let bits = log2_int(n)
   let (swap_a, swap_b) = build_swap_pairs(n, bits)
-  let tw_r4 = build_tw_r4(n, bits)
+  let tw_r4 = build_tw_r4(n, bits, unpack)
   let (v_self, v_swap_a, v_swap_b) = build_v128_bitrev(n, bits)
-  let tw_r4_v = build_tw_r4_v128(n, bits)
+  let tw_r4_v = build_tw_r4_v128(n, bits, tw_r4)
   let half_plan : FftPlan? = if with_half && n >= 4 {
     Some(FftPlan::new_internal(n / 2, false))
   } else {
@@ -910,8 +951,8 @@ pub fn RealFftPlan::new(n : Int32) -> RealFftPlan {
     )
   }
   let half = n / 2
-  let half_plan = FftPlan::new_internal(half, false)
   let (cos_u, sin_u) = build_unpack_twiddles(n)
+  let half_plan = FftPlan::new_internal(half, false, unpack=(cos_u, sin_u))
   let (cos_u_v, sin_u_v) = build_unpack_twiddles_v128(cos_u, sin_u, n)
   let zero = @simd.f64x2_splat(0.0)
   let v_len = if half >= 4 { half / 2 } else { 0 }
@@ -1117,16 +1158,24 @@ pub fn RealFftPlan::forward_power(
   let i1 = @simd.f64x2_extract_lane(im_v[0], 1)
   let rm1 = @simd.f64x2_extract_lane(re_v[quarter - 1], 1)
   let im1 = @simd.f64x2_extract_lane(im_v[quarter - 1], 1)
-  let pk1 = r1 * r1 + i1 * i1
-  let pm1 = rm1 * rm1 + im1 * im1
-  let er1 = 0.5 * (pk1 + pm1)
-  let dr1 = (r1 * im1 + rm1 * i1) * self.cos_u[1] +
-    0.5 * (pk1 - pm1) * self.sin_u[1]
-  power[1] = er1 + dr1
-  power[half - 1] = er1 - dr1
+  // Reconstruct the real and imaginary parts before squaring. Computing
+  // a small power as the difference of two large powers loses quiet
+  // bins (or makes them negative) before the log in a cepstrogram.
+  let er1 = r1 + rm1
+  let ei1 = i1 - im1
+  let or1 = i1 + im1
+  let oi1 = rm1 - r1
+  let tr1 = or1 * self.cos_u[1] - oi1 * self.sin_u[1]
+  let ti1 = or1 * self.sin_u[1] + oi1 * self.cos_u[1]
+  let ar = er1 + tr1
+  let ai = ei1 + ti1
+  let br = er1 - tr1
+  let bi = ei1 - ti1
+  power[1] = 0.25 * (ar * ar + ai * ai)
+  power[half - 1] = 0.25 * (br * br + bi * bi)
   // k = 2j, 2j+1 for j in 1..<quarter/2
   let qh = quarter / 2
-  let half_v = @simd.f64x2_splat(0.5)
+  let quarter_v = @simd.f64x2_splat(0.25)
   let cos_v = self.cos_u_v
   let sin_v = self.sin_u_v
   for j in 1..<qh {
@@ -1174,23 +1223,30 @@ pub fn RealFftPlan::forward_power(
       30,
       31,
     )
-    let pk = @simd.f64x2_add(@simd.f64x2_mul(rk, rk), @simd.f64x2_mul(ik, ik))
-    let pm = @simd.f64x2_add(
-      @simd.f64x2_mul(rm, rm),
-      @simd.f64x2_mul(im_m, im_m),
+    let er = @simd.f64x2_add(rk, rm)
+    let ei = @simd.f64x2_sub(ik, im_m)
+    let or_ = @simd.f64x2_add(ik, im_m)
+    let oi = @simd.f64x2_sub(rm, rk)
+    let tr = @simd.f64x2_sub(
+      @simd.f64x2_mul(or_, cos_v[j]),
+      @simd.f64x2_mul(oi, sin_v[j]),
     )
-    let er = @simd.f64x2_mul(half_v, @simd.f64x2_add(pk, pm))
-    let cross = @simd.f64x2_add(
-      @simd.f64x2_mul(rk, im_m),
-      @simd.f64x2_mul(rm, ik),
+    let ti = @simd.f64x2_add(
+      @simd.f64x2_mul(or_, sin_v[j]),
+      @simd.f64x2_mul(oi, cos_v[j]),
     )
-    let diff = @simd.f64x2_mul(half_v, @simd.f64x2_sub(pk, pm))
-    let dr = @simd.f64x2_add(
-      @simd.f64x2_mul(cross, cos_v[j]),
-      @simd.f64x2_mul(diff, sin_v[j]),
+    let xr = @simd.f64x2_add(er, tr)
+    let xi = @simd.f64x2_add(ei, ti)
+    let yr = @simd.f64x2_sub(er, tr)
+    let yi = @simd.f64x2_sub(ei, ti)
+    let p_k = @simd.f64x2_mul(
+      quarter_v,
+      @simd.f64x2_add(@simd.f64x2_mul(xr, xr), @simd.f64x2_mul(xi, xi)),
     )
-    let p_k = @simd.f64x2_add(er, dr)
-    let p_m = @simd.f64x2_sub(er, dr)
+    let p_m = @simd.f64x2_mul(
+      quarter_v,
+      @simd.f64x2_add(@simd.f64x2_mul(yr, yr), @simd.f64x2_mul(yi, yi)),
+    )
     let k = 2 * j
     let m = half - k
     power[k] = @simd.f64x2_extract_lane(p_k, 0)

@@ -152,7 +152,7 @@ test "point_process_cc jitter and shimmer on clean and AM sines" {
   assert_true(sa_db > 0.4 && sa_db < 1.3)
   assert_true(approx(dda, 3.0 * apq3, 1.0e-12))
 
-  // Exact analytical shimmer check on zero-crossing-aligned PointProcess
+  // Exact analytical shimmer check on peak-aligned PointProcess
   // with alternating cycle amplitudes 1.0 and 1.1.
   let alt : FixedArray[Double] = FixedArray::make(n, 0.0)
   for i in 0..<n {
@@ -162,7 +162,7 @@ test "point_process_cc jitter and shimmer on clean and AM sines" {
   }
   let z_pts : Array[Double] = []
   for c in 0..<=199 {
-    z_pts.push(c.to_double() * 0.005)
+    z_pts.push((c.to_double() + 0.25) * 0.005)
   }
   let z_fa : FixedArray[Double] = FixedArray::make(z_pts.length(), 0.0)
   for i in 0..<z_pts.length() {

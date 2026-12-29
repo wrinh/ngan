@@ -53,15 +53,15 @@ fn slice_frame_grid(
   dur : Double,
   window_dur : Double,
   span : @types.AnalysisSpan?,
+  edge_shift~ : Double = 0.0,
 ) -> FrameGrid? {
   guard span is Some(s) else {
     return Some({ count: nf, t1, dt, origin: t1, first: 0, offset: 0.0, })
   }
   let half = 0.5 * window_dur
-  let first = @math.ceil_int((s.offset + half - t1 - 1.0e-9) / dt).max(0)
-  let last = @math.floor_int((s.offset + dur - half - t1 + 1.0e-9) / dt).min(
-    nf - 1,
-  )
+  let edge = s.offset + edge_shift
+  let first = @math.ceil_int((edge + half - t1 - 1.0e-9) / dt).max(0)
+  let last = @math.floor_int((edge + dur - half - t1 + 1.0e-9) / dt).min(nf - 1)
   if last < first {
     None
   } else {
@@ -74,6 +74,41 @@ fn slice_frame_grid(
       offset: s.offset,
     })
   }
+}
+
+///|
+// Sampled_indexToX in the Praat 7 reference binary uses a fused
+// multiply-add. Recover the discarded product and sum bits with Dekker's
+// split so half-sample ties round the same way on standard WebAssembly.
+fn FrameGrid::centre(self : FrameGrid, i : Int32) -> Double {
+  let k = (self.first + i).to_double()
+  let p = k * self.dt
+  let split = 134217729.0 * self.dt
+  let hi = split - (split - self.dt)
+  let low = self.dt - hi
+  let ks = 134217729.0 * k
+  let kh = ks - (ks - k)
+  let kl = k - kh
+  let ep = kh * hi - p + kh * low + kl * hi + kl * low
+  let s = self.origin + p
+  let d = s - p
+  let es = p - (s - d) + (self.origin - d)
+  s + (ep + es)
+}
+
+///|
+fn FrameGrid::window_start(
+  self : FrameGrid,
+  i : Int32,
+  width : Double,
+  fs : Double,
+  x1? : Double,
+) -> Int32 {
+  let start = self.centre(i) - 0.5 * width
+  let dx = 1.0 / fs
+  @math.round_int((start - x1.unwrap_or(0.5 * dx)) / dx + 1.0) -
+  1 -
+  @math.round_int(self.offset * fs)
 }
 
 ///|

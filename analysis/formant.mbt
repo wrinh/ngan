@@ -39,6 +39,7 @@ fn formants_core(
   max_num_formants~ : Int32,
   window_length~ : Double,
   span? : @types.AnalysisSpan,
+  input_duration? : Double,
   buffers? : FrameBuffers,
 ) -> @types.FormantTier {
   let empty : Array[@types.FormantFrame] = []
@@ -49,26 +50,27 @@ fn formants_core(
   // 3) Framing.
   let dt = if time_step > 0.0 { time_step } else { 0.25 * window_length }
   let dt_window = 2.0 * window_length
-  let halfnsamp = @math.floor_int(dt_window * fs) / 2
+  let window_samples = @math.floor_int(dt_window / (1.0 / fs))
+  let halfnsamp = window_samples / 2
   let nwin = halfnsamp * 2
   let order = 2 * max_num_formants
   if halfnsamp < 2 || nwin < order + 1 {
     return { t1: 0.0, dt: 0.0, frames: empty, }
   }
-  let dur = resampled_slice_duration(n, fs, span)
-  guard short_term_analysis(dur, nwin.to_double() / fs, dt, span?) is Some(sa) else {
+  guard resampled_grid(n, fs, dt_window, dt, span, input_duration, burg=true)
+    is Some((sa, x1)) else {
     return { t1: 0.0, dt: 0.0, frames: empty, }
   }
   let { count: nframes, t1, .. } = sa
   let nyquist = 0.5 * fs
   let scratch = if buffers is Some(b) &&
     b.formants is Some(f) &&
-    f.win.length() == nwin &&
+    f.win.length() == window_samples &&
     f.a.length() == order + 1 {
     f
   } else {
     let f : FormantBuffers = {
-      win: @dsp.gaussian_window(nwin),
+      win: @dsp.gaussian_window(window_samples),
       wframe: FixedArray::make(nwin, 0.0),
       burg: @dsp.BurgPlan::new(nwin, order~),
       a: FixedArray::make(order + 1, 0.0),
@@ -83,7 +85,9 @@ fn formants_core(
   let frames : Array[@types.FormantFrame] = []
   for fi in 0..<nframes {
     let t = t1 + fi.to_double() * dt
-    let lo = sa.low_index(fi, fs)
+    let lo = @math.floor_int((sa.centre(fi) - x1) / (1.0 / fs) + 1.0) -
+      1 -
+      @math.round_int(sa.offset * fs)
     let mut left = lo + 1 - halfnsamp
     let mut right = lo + halfnsamp
     if left < 0 {
@@ -162,10 +166,8 @@ fn formants_core(
 /// Formant analysis with the parameters of Praat's
 /// `To Formant (burg)...`.
 ///
-/// 1. The sound is resampled to `2 * max_formant_freq` Hz with a
-///    Kaiser-weighted band-limited sinc kernel (Praat zeroes the spectrum
-///    above the target Nyquist and interpolates with a 50-term sinc;
-///    ngan's Kaiser-12/32-crossing kernel reaches the same effect).
+/// 1. The sound is resampled to `2 * max_formant_freq` Hz on a symmetric
+///    grid using Praat's Fourier cutoff and depth-50 sinc interpolation.
 /// 2. A first-order pre-emphasis with turnover `pre_emphasis_from` Hz is
 ///    applied over the whole signal: `y[n] = x[n] - alpha x[n-1]` with
 ///    `alpha = exp(-2 pi f / fs)` (Praat's Sound_preEmphasize).
@@ -209,7 +211,7 @@ pub fn formants(
     }
     d
   } else {
-    @dsp.sinc_resample(samples, ratio=target_fs / sample_rate)
+    @dsp.praat_resample(samples, fs_in=sample_rate, fs_out=target_fs)
   }
   let fs = if same_rate { sample_rate } else { target_fs }
   let n = data.length()
@@ -220,8 +222,13 @@ pub fn formants(
     data[i] -= alpha * data[i - 1]
     i -= 1
   }
-  formants_from_preprocessed(
+  formants_core(
     data,
+    input_duration?=if same_rate {
+      None
+    } else {
+      Some(nx.to_double() / sample_rate)
+    },
     fs~,
     time_step~,
     max_num_formants~,

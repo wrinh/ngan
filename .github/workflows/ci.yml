@@ -31,3 +31,31 @@ jobs:
           npm --prefix npm run build
       - name: Run SDK and Praat numerical regression tests
         run: npm --prefix npm test
+
+  browser:
+    name: Browser (${{ matrix.browser }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        browser: [chromium, firefox, webkit]
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: "26"
+      - name: Install MoonBit
+        run: |
+          curl -fsSL https://cli.moonbitlang.com/install/unix.sh | bash
+          echo "$HOME/.moon/bin" >> "$GITHUB_PATH"
+      - name: Install npm dependencies
+        run: npm --prefix npm ci
+      - name: Build npm SDK
+        run: npm --prefix npm run build
+      - name: Install Playwright (${{ matrix.browser }})
+        run: node npm/node_modules/playwright/cli.js install --with-deps ${{ matrix.browser }}
+      - name: Run browser tests (${{ matrix.browser }})
+        run: npm --prefix npm run test:browser
+        env:
+          NGAN_BROWSER: ${{ matrix.browser }}

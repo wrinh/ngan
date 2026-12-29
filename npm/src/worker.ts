@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 ngan contributors
 
-import { mergeChunkAnalyses, mergeChunkStream, planAudioChunks } from './chunked.js';
+import { chunkRates, mergeChunkAnalyses, mergeChunkStream, planAudioChunks, sliceRates, type PreparedRate } from './chunked.js';
 import { compileNganWasmModule, resolveWasmBytes } from './loader.js';
 import type {
   AcousticAnalysis,
@@ -827,10 +827,20 @@ export class NganWorkerPool {
     return res as AcousticAnalysis;
   }
 
+  private async prepareRates(samples: SampleArray, sampleRate: number,
+    options: LongAudioAnalysisOptions, chunks: number): Promise<PreparedRate[]> {
+    const rates = chunkRates(samples.length, sampleRate, options, chunks);
+    if (!rates.length) return [];
+    return this.enqueue<PreparedRate[]>(id => ({
+      type: 'call', id, method: 'prepareChunkRates', args: [samples, sampleRate, rates],
+    }), [], options.signal);
+  }
+
   private runChunk(
     samples: SampleArray,
     sampleRate: number,
     descriptor: AudioChunkDescriptor,
+    rates: PreparedRate[],
     serializableOpts: Omit<
       LongAudioAnalysisOptions,
       'onProgress' | 'onChunk' | 'signal' | 'transfer'
@@ -842,6 +852,8 @@ export class NganWorkerPool {
       descriptor.sliceStartSample,
       descriptor.sliceEndSample,
     );
+    const prepared = sliceRates(rates, descriptor);
+    for (const input of prepared) transfer.push(input.samples.buffer as ArrayBuffer);
     return this.enqueue<AudioChunkAnalysisResult>(
       (id) => ({
         type: 'analyzeChunk',
@@ -849,6 +861,7 @@ export class NganWorkerPool {
         samples: slice,
         sampleRate,
         descriptor,
+        prepared,
         options: serializableOpts,
       }),
       transfer,
@@ -903,6 +916,8 @@ export class NganWorkerPool {
     }
 
     const tStart = performance.now();
+    const rates = await this.prepareRates(samples, sampleRate, options, descriptors.length);
+    if (signal?.aborted) throw createAbortError();
     const results = new Array<AudioChunkAnalysisResult>(descriptors.length);
     const localAbort = new AbortController();
     const onExternalAbort = () => localAbort.abort();
@@ -923,6 +938,7 @@ export class NganWorkerPool {
             samples,
             sampleRate,
             desc,
+            rates,
             serializableOpts,
             localAbort.signal,
           );
@@ -1018,6 +1034,8 @@ export class NganWorkerPool {
     if (descriptors.length === 0) return;
 
     const tStart = performance.now();
+    const rates = await this.prepareRates(samples, sampleRate, options, descriptors.length);
+    if (signal?.aborted) throw createAbortError();
     const localAbort = new AbortController();
     const onExternalAbort = () => localAbort.abort();
     signal?.addEventListener('abort', onExternalAbort, { once: true });
@@ -1050,6 +1068,7 @@ export class NganWorkerPool {
           samples,
           sampleRate,
           desc,
+          rates,
           serializableOpts,
           localAbort.signal,
         ).then(

@@ -3,6 +3,7 @@
 
 import {
   analyzeAudioChunkSlice,
+  type PreparedRate,
   mergeChunkAnalyses,
   streamLongAudio,
 } from './chunked.js';
@@ -39,6 +40,7 @@ type RpcRequest =
       samples: SampleArray;
       sampleRate: number;
       descriptor: AudioChunkDescriptor;
+      prepared: PreparedRate[];
       options: Omit<LongAudioAnalysisOptions, 'onProgress' | 'onChunk' | 'signal'>;
     }
   | {
@@ -226,6 +228,7 @@ export async function startNganWorkerHost(): Promise<void> {
           msg.sampleRate,
           msg.descriptor,
           msg.options,
+          msg.prepared,
         );
         const transfer = collectTransferables(result);
         port.postMessage({ type: 'result', id: msg.id, result }, transfer);

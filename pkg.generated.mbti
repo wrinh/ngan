@@ -1,4 +1,4 @@
-// Generated file, DON'T EDIT IT
+// Generated using `moon info`, DON'T EDIT IT
 package "wrinh/ngan"
 
 import {
@@ -41,7 +41,7 @@ pub fn bark_to_hz(Double) -> Double
 
 pub fn center_of_gravity(FixedArray[Double], sample_rate~ : Double, power? : Double, fmin? : Double, fmax? : Double) -> Double?
 
-pub fn cpps(@types.PowerCepstrogram, subtract_tilt_before_smoothing? : Bool, time_averaging_window? : Double, quefrency_averaging_window? : Double, peak_search_pitch_floor? : Double, peak_search_pitch_ceiling? : Double, tolerance? : Double, interpolation? : String, tilt_line_quefrency_min? : Double, tilt_line_quefrency_max? : Double, line_type? : String, fit_method? : String) -> Double?
+pub fn cpps(@types.PowerCepstrogram, subtract_tilt_before_smoothing? : Bool, time_averaging_window? : Double, quefrency_averaging_window? : Double, peak_search_pitch_floor? : Double, peak_search_pitch_ceiling? : Double, tolerance? : Double, interpolation? : String, tilt_line_quefrency_min? : Double, tilt_line_quefrency_max? : Double, line_type? : String, fit_method? : String, frame_range? : (Double, Double)) -> Double?
 
 pub fn erb_to_hz(Double) -> Double
 
@@ -63,7 +63,7 @@ pub fn hz_to_semitones(Double, reference_hz? : Double) -> Double
 
 pub fn intensity(FixedArray[Double], sample_rate~ : Double, min_pitch? : Double, time_step? : Double, subtract_mean? : Bool, span? : @types.AnalysisSpan) -> @types.IntensityTier
 
-pub fn jitter(@types.PointProcess, tmin? : Double, tmax? : Double, shortest_period? : Double, longest_period? : Double, max_period_factor? : Double) -> @types.JitterMetrics
+pub fn jitter(@types.PointProcess, totals? : @types.VoiceTotals, tmin? : Double, tmax? : Double, shortest_period? : Double, longest_period? : Double, max_period_factor? : Double) -> @types.JitterMetrics
 
 pub fn ltas(FixedArray[Double], sample_rate~ : Double, bandwidth? : Double) -> @types.Ltas
 
@@ -71,7 +71,7 @@ pub fn mel_and_bark_spectrogram(FixedArray[Double], sample_rate~ : Double, windo
 
 pub fn mel_spectrogram(FixedArray[Double], sample_rate~ : Double, window_length? : Double, time_step? : Double, position_of_first_filter? : Double, distance_between_filters? : Double, maximum_frequency? : Double, span? : @types.AnalysisSpan) -> @types.FilterBankMatrix
 
-pub fn mel_spectrogram_to_mfcc(@types.FilterBankMatrix, number_of_coefficients? : Int32) -> @types.Mfcc
+pub fn mel_spectrogram_to_mfcc(@types.FilterBankMatrix, number_of_coefficients? : Int32, maximum_mel? : Double) -> @types.Mfcc
 
 pub fn mel_to_hz(Double) -> Double
 
@@ -89,7 +89,7 @@ pub fn point_process_cc(FixedArray[Double], sample_rate~ : Double, pitch_floor? 
 
 pub fn power_cepstrogram(FixedArray[Double], sample_rate~ : Double, pitch_floor? : Double, time_step? : Double, maximum_frequency? : Double, pre_emphasis_from? : Double) -> @types.PowerCepstrogram
 
-pub fn power_cepstrogram_from_preprocessed(FixedArray[Double], fs~ : Double, pitch_floor? : Double, time_step? : Double, span? : @types.AnalysisSpan) -> @types.PowerCepstrogram
+pub fn power_cepstrogram_from_preprocessed(FixedArray[Double], fs~ : Double, pitch_floor? : Double, time_step? : Double, span? : @types.AnalysisSpan, input_duration? : Double) -> @types.PowerCepstrogram
 
 pub fn resynthesize_manipulation(FixedArray[Double], @types.Manipulation, pitch_floor? : Double, pitch_ceiling? : Double, max_period_factor? : Double) -> FixedArray[Double]
 
@@ -97,7 +97,7 @@ pub fn resynthesize_psola(FixedArray[Double], sample_rate~ : Double, pitch_point
 
 pub fn semitones_to_hz(Double, reference_hz? : Double) -> Double
 
-pub fn shimmer(FixedArray[Double], sample_rate~ : Double, pp~ : @types.PointProcess, tmin? : Double, tmax? : Double, shortest_period? : Double, longest_period? : Double, max_period_factor? : Double, max_amplitude_factor? : Double) -> @types.ShimmerMetrics
+pub fn shimmer(FixedArray[Double], sample_rate~ : Double, pp~ : @types.PointProcess, tmin? : Double, tmax? : Double, shortest_period? : Double, longest_period? : Double, max_period_factor? : Double, max_amplitude_factor? : Double, totals? : @types.VoiceTotals) -> @types.ShimmerMetrics
 
 pub fn sound_and_pitch_to_point_process_cc(FixedArray[Double], sample_rate~ : Double, pitch~ : @types.PitchTier) -> @types.PointProcess
 
@@ -123,7 +123,7 @@ pub fn track_formants(@types.FormantTier, num_tracks? : Int32, ref_f1? : Double,
 
 pub fn voice_breaks(@types.PitchTier, @types.PointProcess, tmin? : Double, tmax? : Double, pitch_floor? : Double, max_period_factor? : Double) -> @types.VoiceBreaks
 
-pub fn voice_report(FixedArray[Double], sample_rate~ : Double, tmin? : Double, tmax? : Double, pitch_floor? : Double, pitch_ceiling? : Double, max_period_factor? : Double, max_amplitude_factor? : Double, use_filtered_ac? : Bool, pitch? : @types.PitchTier, harmonicity? : @types.HarmonicityTier, pulses? : @types.PointProcess) -> @types.VoiceReport
+pub fn voice_report(FixedArray[Double], sample_rate~ : Double, tmin? : Double, tmax? : Double, pitch_floor? : Double, pitch_ceiling? : Double, max_period_factor? : Double, max_amplitude_factor? : Double, use_filtered_ac? : Bool, pitch? : @types.PitchTier, harmonicity? : @types.HarmonicityTier, pulses? : @types.PointProcess, totals? : @types.VoiceTotals) -> @types.VoiceReport
 
 // Errors
 
@@ -201,5 +201,7 @@ pub using @types {type TextPoint}
 pub using @types {type VoiceBreaks}
 
 pub using @types {type VoiceReport}
+
+pub using @types {type VoiceTotals}
 
 // Traits

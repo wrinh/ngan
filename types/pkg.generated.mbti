@@ -1,8 +1,9 @@
-// Generated file, DON'T EDIT IT
+// Generated using `moon info`, DON'T EDIT IT
 package "wrinh/ngan/types"
 
 import {
   "moonbitlang/core/debug",
+  "moonbitlang/core/json",
 }
 
 // Values
@@ -323,6 +324,27 @@ pub(all) struct VoiceReport {
   jitter : JitterMetrics
   shimmer : ShimmerMetrics
 }
+
+#derive(@json.ToJson)
+pub(all) struct VoiceTotals {
+  start : Double
+  end : Double
+  mut frames : Int32
+  mut pitch : (Double, Int32)
+  mut hnr : (Double, Int32)
+  mut period : (Double, Int32)
+  mut jitter : (Double, Int32)
+  mut rap : (Double, Int32)
+  mut ppq5 : (Double, Int32)
+  mut amplitude : (Double, Int32)
+  mut trailing : Double
+  mut shimmer : (Double, Int32)
+  mut db : (Double, Int32)
+  mut apq3 : (Double, Int32)
+  mut apq5 : (Double, Int32)
+  mut apq11 : (Double, Int32)
+}
+pub fn VoiceTotals::new(Double, Double) -> Self
 
 // Type aliases
 
