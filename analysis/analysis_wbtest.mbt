@@ -438,3 +438,23 @@ test "stream contexts reuse workspaces but invalidate sample-dependent tiers" {
   assert_false(physical_equal(ac.rplan, scratch.pitch.unwrap().rplan))
   assert_false(physical_equal(form.burg, scratch.formants.unwrap().burg))
 }
+
+///|
+test "PraatRng matches Praat MT19937-64 sequence and 8-12 ms uniform bounds" {
+  let rng = PraatRng::new(5489UL)
+  // Canonical Nishimura & Matsumoto MT19937-64 outputs for seed 5489.
+  assert_true(rng.next_u64() == 14514284786278117030UL)
+  assert_true(rng.next_u64() == 4620546740167642908UL)
+  assert_true(rng.next_u64() == 13109570281517897720UL)
+  assert_true(rng.next_u64() == 17462938647148434322UL)
+  assert_true(rng.next_u64() == 355488278567739596UL)
+  let hops = PraatRng::new(5489UL)
+  let mut sum = 0.0
+  let count = 1000
+  for _ in 0..<count {
+    let h = hops.uniform(0.008, 0.012)
+    assert_true(h >= 0.008 && h < 0.012)
+    sum += h
+  }
+  assert_true(approx(sum / count.to_double(), 0.01, 2.0e-4))
+}

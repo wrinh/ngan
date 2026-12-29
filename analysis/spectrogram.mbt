@@ -24,6 +24,7 @@ fn empty_spectrogram() -> @types.Spectrogram {
 /// `To Spectrogram...`.
 ///
 /// The effective analysis window is `window_length` seconds; the actual
+/// Hanning window for LTSF spans that length. The default
 /// Gaussian window spans twice that (Praat's formula
 /// `(exp(-48 phase^2) - exp(-12)) / (1 - exp(-12))` with the phase in
 /// [-0.5, 0.5]). The time and frequency steps are raised to at least
@@ -45,6 +46,7 @@ pub fn spectrogram(
   time_step~ : Double = 0.002,
   frequency_step~ : Double = 20.0,
   span? : @types.AnalysisSpan,
+  hanning~ : Bool = false,
 ) -> @types.Spectrogram {
   let nx = samples.length()
   if nx == 0 || sample_rate <= 0.0 || window_length <= 0.0 {
@@ -54,7 +56,7 @@ pub fn spectrogram(
   let nyquist = 0.5 / dx
   let dur = nx.to_double() * dx
   // Gaussian window: the physical width is twice the effective width.
-  let physical_width = 2.0 * window_length
+  let physical_width = if hanning { window_length } else { 2.0 * window_length }
   if physical_width > dur {
     return empty_spectrogram()
   }
@@ -65,7 +67,11 @@ pub fn spectrogram(
   let mut freq_step = @math.dmax(frequency_step, effective_freq_width / 8.0)
   // Time sampling.
   let approximate_samples_per_window = @math.floor_int(
-    physical_width * sample_rate,
+    if hanning {
+      physical_width / dx
+    } else {
+      physical_width * sample_rate
+    },
   )
   let halfnsamp = approximate_samples_per_window / 2 - 1
   let nwin = halfnsamp * 2
@@ -108,7 +114,7 @@ pub fn spectrogram(
   if number_of_freqs < 1 {
     return empty_spectrogram()
   }
-  // Gaussian window (Praat's exact spectrogram formula).
+  // Praat's Gaussian analysis or its Hanning window for speech activity.
   let window : FixedArray[Double] = FixedArray::make(nwin, 0.0)
   let samples_per_window_f = physical_width / dx
   let imid = 0.5 * (nwin + 1).to_double()
@@ -116,7 +122,15 @@ pub fn spectrogram(
   let mut windowssq = 0.0
   for i in 0..<nwin {
     let phase = ((i + 1).to_double() - imid) / samples_per_window_f
-    let w = (@math.exp(-48.0 * phase * phase) - edge) / (1.0 - edge)
+    let w = if hanning {
+      0.5 *
+      (
+        1.0 -
+        @math.cos(2.0 * @math.PI * (i + 1).to_double() / samples_per_window_f)
+      )
+    } else {
+      (@math.exp(-48.0 * phase * phase) - edge) / (1.0 - edge)
+    }
     window[i] = w
     windowssq += w * w
   }

@@ -29,6 +29,14 @@
 
 ///|
 pub using @types {
+  type Spectrum,
+  type Cepstrum,
+  type LpcFrame,
+  type Lpc,
+  type FormantPath,
+  type TonePoint,
+  type ToneContour,
+  type DtwResult,
   type AnalysisSpan,
   type PitchFrame,
   type FormantValue,
@@ -81,6 +89,18 @@ pub using @textgrid {parse_textgrid, to_textgrid_string}
 ///|
 pub using @analysis {
   type AnalysisContext,
+  type SilenceCache,
+  lpc_burg,
+  spectrum,
+  spectrum_to_cepstrum,
+  formant_path,
+  detect_silences,
+  detect_speech_activity,
+  change_gender,
+  normalize_f0,
+  five_level,
+  tone_contour,
+  dtw,
   intensity,
   pitch_ac,
   pitch_cc,
@@ -157,6 +177,37 @@ pub fn analyze_formants(
     max_num_formants=max_formants,
     max_formant_freq~,
   )
+}
+
+///|
+/// Extract intervals in input order. Each recording keeps its identifier
+/// and its own parse result, so one malformed TextGrid cannot drop a batch.
+pub fn analyze_textgrid_batch(
+  inputs : ArrayView[(String, FixedArray[Double], Double, String)],
+  tier_name? : String,
+  trajectory_points~ : ArrayView[Double] = [0.2, 0.5, 0.8],
+  skip_empty~ : Bool = true,
+  energy_intensity~ : Bool = true,
+) -> Array[(String, Result[Array[@types.SegmentSummary], @types.TextGridError])] {
+  let out = []
+  for item in inputs {
+    let (id, samples, fs, src) = item
+    let result = Ok(
+      analyze_textgrid_segments(
+        samples,
+        sample_rate=fs,
+        src,
+        tier_name?,
+        trajectory_points~,
+        skip_empty~,
+        energy_intensity~,
+      ),
+    ) catch {
+      e => Err(e)
+    }
+    out.push((id, result))
+  }
+  out
 }
 
 ///|

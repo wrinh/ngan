@@ -4,6 +4,23 @@
 import { chunkRates, mergeChunkAnalyses, mergeChunkStream, planAudioChunks, sliceRates, type PreparedRate } from './chunked.js';
 import { compileNganWasmModule, resolveWasmBytes } from './loader.js';
 import type {
+  Cepstrum,
+  ChangeGenderOptions,
+  DtwOptions,
+  DtwResult,
+  FormantPath,
+  FormantPathOptions,
+  Lpc,
+  LpcOptions,
+  SilenceOptions,
+  SilenceResult,
+  SpeechActivityOptions,
+  SpeechActivityResult,
+  Spectrum,
+  TextGridBatchResult,
+  TextGridInput,
+  ToneContour,
+  ToneOptions,
   AcousticAnalysis,
   AnalyzeAllOptions,
   AudioChunkAnalysisResult,
@@ -696,6 +713,58 @@ export class NganWorkerPool {
     options: SpectralOptions = {},
   ): Promise<SpectralAnalysis> {
     return this.call('analyzeSpectral', [samples, sampleRate, options]);
+  }
+
+  analyzeSpectrum(samples: SampleArray, sampleRate: number): Promise<Spectrum> {
+    return this.call('analyzeSpectrum', [samples, sampleRate]);
+  }
+
+  analyzeCepstrum(samples: SampleArray, sampleRate: number): Promise<Cepstrum> {
+    return this.call('analyzeCepstrum', [samples, sampleRate]);
+  }
+
+  analyzeLpc(samples: SampleArray, sampleRate: number, options: LpcOptions = {}): Promise<Lpc> {
+    return this.call('analyzeLpc', [samples, sampleRate, options]);
+  }
+
+  analyzeFormantPath(samples: SampleArray, sampleRate: number, options: FormantPathOptions = {}): Promise<FormantPath> {
+    return this.call('analyzeFormantPath', [samples, sampleRate, options]);
+  }
+
+  detectSilences(samples: SampleArray, sampleRate: number, options: SilenceOptions = {}): Promise<SilenceResult> {
+    return this.call('detectSilences', [samples, sampleRate, options]);
+  }
+
+  analyzeTone(samples: SampleArray, sampleRate: number, options: ToneOptions = {}): Promise<ToneContour> {
+    return this.call('analyzeTone', [samples, sampleRate, options]);
+  }
+
+  detectSpeechActivity(samples: SampleArray, sampleRate: number, options: SpeechActivityOptions = {}): Promise<SpeechActivityResult> {
+    return this.call('detectSpeechActivity', [samples, sampleRate, options]);
+  }
+
+  changeGender(samples: SampleArray, sampleRate: number, options: ChangeGenderOptions = {}): Promise<Float64Array> {
+    return this.call('changeGender', [samples, sampleRate, options]);
+  }
+
+  dtw(a: SampleArray, b: SampleArray, options: DtwOptions = {}): Promise<DtwResult> {
+    return this.call('dtw', [a, b, options]);
+  }
+
+  /** Keep at most one recording per worker in flight, preserving corpus order. */
+  async analyzeTextGridBatch(inputs: readonly TextGridInput[], options: TextGridAnalysisOptions = {}): Promise<TextGridBatchResult[]> {
+    const results = new Array<TextGridBatchResult>(inputs.length);
+    let next = 0;
+    const run = async () => {
+      while (next < inputs.length) {
+        const i = next++;
+        const input = inputs[i]!;
+        const rows = await this.call<TextGridBatchResult[]>('analyzeTextGridBatch', [[input], options]);
+        results[i] = rows[0]!;
+      }
+    };
+    await Promise.all(Array.from({ length: Math.min(this.poolSize, inputs.length) }, run));
+    return results;
   }
 
   analyzeTextGridSegments(

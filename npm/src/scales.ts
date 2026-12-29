@@ -3,6 +3,19 @@
 
 import type { Spectrogram } from './types.js';
 
+/** Logarithmic position in a speaker's pitch range, clipped to [0, 1]. */
+export function normalizeF0(hz: number, low: number, high: number): number | null {
+  if (![hz, low, high].every(Number.isFinite) || hz <= 0 || low <= 0 || high < low) return null;
+  if (high === low) return 0.5;
+  return Math.min(1, Math.max(0, Math.log2(hz / low) / Math.log2(high / low)));
+}
+
+/** Chao level in 1..5, or null for missing F0. */
+export function fiveLevel(hz: number, low: number, high: number): number | null {
+  const value = normalizeF0(hz, low, high);
+  return value == null ? null : Math.max(1, Math.ceil(value * 5));
+}
+
 /**
  * Convert frequency in Hz to semitones relative to `referenceHz`
  * (Praat default 100 Hz): `12 * log2(hz / referenceHz)`.

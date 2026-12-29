@@ -8,6 +8,23 @@ import {
 import { loadNganWasm } from './loader.js';
 import { NganStreamSession, startMicrophoneStream } from './stream.js';
 import type {
+  Cepstrum,
+  ChangeGenderOptions,
+  DtwOptions,
+  DtwResult,
+  FormantPath,
+  FormantPathOptions,
+  Lpc,
+  LpcOptions,
+  SilenceOptions,
+  SilenceResult,
+  SpeechActivityOptions,
+  SpeechActivityResult,
+  Spectrum,
+  TextGridBatchResult,
+  TextGridInput,
+  ToneContour,
+  ToneOptions,
   AcousticAnalysis,
   AnalyzeAllOptions,
   AudioChunkAnalysisResult,
@@ -72,6 +89,23 @@ export {
   createNganWorkerPool,
   createNganWorker,
 } from './worker.js';
+
+function nonnegative(value: number): number {
+  if (!Number.isFinite(value) || value < 0) throw new RangeError('Expected a finite nonnegative number.');
+  return value;
+}
+
+function positive(value: number): number {
+  if (nonnegative(value) === 0) throw new RangeError('Expected a positive number.');
+  return value;
+}
+
+function integer(value: number, min: number, max = 0x7fffffff): number {
+  if (!Number.isInteger(value) || value < min || value > max) {
+    throw new RangeError(`Expected an integer between ${min} and ${max}.`);
+  }
+  return value;
+}
 
 /**
  * High-level TypeScript wrapper around the `ngan` WebAssembly GC engine.
@@ -1205,13 +1239,228 @@ export class NganEngine {
     return this.analyzeActiveSpectral(sampleRate, options);
   }
 
+  /** Complex, one-sided spectrum in Pa s. */
+  analyzeSpectrum(samples: SampleArray, sampleRate: number): Spectrum {
+    this.writeSamples(samples);
+    const df = this.exports.analyze_spectrum(positive(sampleRate), 0);
+    const data = this.readOutMatrixF64();
+    return { df, real: data.subarray(0, data.length / 2), imaginary: data.subarray(data.length / 2) };
+  }
+
+  /** Signed real cepstrum of the log power spectrum. */
+  analyzeCepstrum(samples: SampleArray, sampleRate: number): Cepstrum {
+    this.writeSamples(samples);
+    const dq = this.exports.analyze_spectrum(positive(sampleRate), 1);
+    return { dq, values: this.readOutMatrixF64() };
+  }
+
+  analyzeLpc(samples: SampleArray, sampleRate: number, options: LpcOptions = {}): Lpc {
+    const order = integer(options.order ?? 16, 1, 1024);
+    const dt = positive(options.timeStep ?? 0.005);
+    const window = positive(options.windowLength ?? 0.025);
+    if (Math.round(2 * window * positive(sampleRate)) <= order) {
+      throw new RangeError('LPC order must be smaller than the analysis frame.');
+    }
+    this.writeSamples(samples);
+    this.exports.analyze_lpc(sampleRate, order, window, dt, nonnegative(options.preEmphasisFrom ?? 50));
+    const data = this.readOutMatrixF64();
+    const frames: Lpc['frames'] = [];
+    for (let i = 0; i < data.length; i += order + 2) {
+      const gain = data[i + 1]!;
+      const coefficients = data.subarray(i + 2, i + 2 + (gain === 0 ? 0 : order));
+      frames.push({ time: data[i]!, gain, coefficients });
+    }
+    return { t1: data[0] ?? 0, dt, sampleRate, frames };
+  }
+
+  analyzeFormantPath(samples: SampleArray, sampleRate: number, o: FormantPathOptions = {}): FormantPath {
+    const dt = positive(o.timeStep ?? 0.005);
+    this.writeSamples(samples);
+    const number = integer(o.maxNumFormants ?? 5, 1, 64);
+    if (o.coefficients && (!o.coefficients.length || o.coefficients.length > number)) {
+      throw new RangeError('Provide one coefficient count per modeled formant.');
+    }
+    const meta = JSON.parse(this.exports.analyze_formant_path_json(
+      positive(sampleRate), positive(o.middleCeiling ?? 5500), integer(o.steps ?? 4, 0, 64),
+      positive(o.stepSize ?? 0.05), dt, positive(o.windowLength ?? 0.025),
+      number, nonnegative(o.preEmphasisFrom ?? 50),
+      o.findPath === false ? 0 : 1, integer(o.tracks ?? 4, 1, 64),
+      nonnegative(o.qWeight ?? 1), nonnegative(o.frequencyWeight ?? 1),
+      nonnegative(o.ceilingWeight ?? 1), nonnegative(o.stressWeight ?? 1),
+      positive(o.stressWindow ?? 0.035), positive(o.stressPower ?? 1.25),
+      nonnegative(o.intensityStepDb ?? 5), o.coefficients?.map(p => integer(p, 1, 64)).join(' ') ?? '',
+      o.pathMode === 'minimum' ? 0 : 1,
+    )) as [number, number, number[]] | null;
+    if (!meta) throw new RangeError('Check FormantPath windows, coefficient counts, weights in [0,1] and maximum ceiling against Nyquist.');
+    const [t1, n, ceilings] = meta;
+    const counts = this.readOutI32();
+    const data = this.readOutMatrixF64();
+    const path = counts.slice(0, n);
+    let k = 0;
+    const stress = ceilings.map(() => new Array<number | null>(n));
+    const intensityWeights = ceilings.map(() => new Array<number>(n));
+    const candidates = ceilings.map((_, i) => ({
+      t1, dt,
+      frames: Array.from({ length: n }, (_, j) => {
+        const value = data[k++]!;
+        stress[i]![j] = Number.isNaN(value) ? null : value;
+        intensityWeights[i]![j] = data[k++]!;
+        const formants = Array.from({ length: counts[(i + 1) * n + j]! }, () =>
+          ({ frequency: data[k++]!, bandwidth: data[k++]! }));
+        return { time: t1 + j * dt, formants };
+      }),
+    }));
+    const frames = Array.from(path, (c, j) => candidates[c]!.frames[j]!);
+    return { ceilings, path, candidates, stress, intensityWeights, selected: { t1, dt, frames } };
+  }
+
+  /** Energy-based VAD and a Praat long-format TextGrid. */
+  detectSilences(samples: SampleArray, sampleRate: number, o: SilenceOptions = {}): SilenceResult {
+    const threshold = o.thresholdDb ?? -25;
+    if (!Number.isFinite(threshold) || threshold >= 0) throw new RangeError('thresholdDb must be negative.');
+    const silent = o.silentLabel ?? 'silent';
+    const sounding = o.soundingLabel ?? 'sounding';
+    if (silent === sounding) throw new RangeError('Use distinct silence and sound labels.');
+    this.writeSamples(samples);
+    const [textGrid, runs] = JSON.parse(this.exports.detect_silences_json(
+      positive(sampleRate), positive(o.pitchFloor ?? 100), nonnegative(o.timeStep ?? 0), threshold,
+      nonnegative(o.minSilence ?? 0.1), nonnegative(o.minSounding ?? 0.1), silent, sounding,
+    )) as [string, [number, number, string][]];
+    return { textGrid, intervals: runs.map(([xmin, xmax, text]) => ({ xmin, xmax, text })) };
+  }
+
+  /** Praat speech activity using long-term spectral flatness and a silence gate. */
+  detectSpeechActivity(samples: SampleArray, sampleRate: number, o: SpeechActivityOptions = {}): SpeechActivityResult {
+    const low = positive(o.minFrequency ?? 70);
+    const high = Math.min(positive(o.maxFrequency ?? 6000), positive(sampleRate) / 2);
+    const flatness = o.flatnessThreshold ?? -10;
+    const threshold = o.thresholdDb ?? -35;
+    const silent = o.silentLabel ?? 'non-speech';
+    const sounding = o.soundingLabel ?? 'speech';
+    const mode = o.mode ?? 'praat';
+    if (mode !== 'praat' && mode !== 'adaptive') {
+      throw new RangeError('Speech activity mode must be "praat" or "adaptive".');
+    }
+    if (low >= high || !Number.isFinite(flatness) || !Number.isFinite(threshold) || threshold >= 0 || silent === sounding) {
+      throw new RangeError('Check speech frequency range, thresholds and distinct labels.');
+    }
+    this.writeSamples(samples);
+    const [textGrid, raw] = JSON.parse(this.exports.detect_speech_activity_json(sampleRate,
+      nonnegative(o.timeStep ?? 0), positive(o.longWindow ?? 0.3), positive(o.shortWindow ?? 0.1),
+      low, high, flatness, threshold, nonnegative(o.minSilence ?? 0.1),
+      nonnegative(o.minSounding ?? 0.1), silent, sounding, mode === 'adaptive' ? 1 : 0,
+    )) as [string, [string, [number, number, string][]][]];
+    const tiers = raw.map(([name, runs]) => ({
+      name, intervals: runs.map(([xmin, xmax, text]) => ({ xmin, xmax, text })),
+    }));
+    return { textGrid, tiers, intervals: tiers[0]!.intervals };
+  }
+
+  changeGender(samples: SampleArray, sampleRate: number, o: ChangeGenderOptions = {}): Float64Array {
+    const ratio = positive(o.formantShiftRatio ?? 1.2);
+    const duration = positive(o.durationFactor ?? 1);
+    const seed = o.seed ?? 5489;
+    if (!Number.isSafeInteger(seed) || seed < 0) {
+      throw new RangeError('seed must be a non-negative safe integer.');
+    }
+    if (duration * ratio < 0.1 || duration * ratio > 10) {
+      throw new RangeError('durationFactor times formantShiftRatio must be in [0.1, 10].');
+    }
+    if (samples.length * duration * Math.max(1, ratio) > 0x3fffffff) {
+      throw new RangeError('Requested synthesis exceeds the sample limit.');
+    }
+    this.writeSamples(samples);
+    const n = this.exports.change_gender(positive(sampleRate), positive(o.pitchFloor ?? 75),
+      positive(o.pitchCeiling ?? 600), ratio, nonnegative(o.pitchMedian ?? 0),
+      nonnegative(o.pitchRangeFactor ?? 1), duration, seed);
+    if (n < 0) throw new RangeError('Check pitch bounds and keep target frequencies positive and below Nyquist.');
+    return this.readOutSamplesF64(n);
+  }
+
+  analyzeTone(samples: SampleArray, sampleRate: number, options: ToneOptions = {}): ToneContour {
+    this.writeSamples(samples);
+    return this.analyzeActiveTone(sampleRate, options);
+  }
+
+  /** Reuse the cached AC pitch when extracting multiple intervals. */
+  analyzeActiveTone(sampleRate: number, o: ToneOptions = {}): ToneContour {
+    const low = o.lowHz === undefined ? 0 : positive(o.lowHz);
+    const high = o.highHz === undefined ? 0 : positive(o.highHz);
+    const start = o.start === undefined ? -1 : nonnegative(o.start);
+    const end = o.end === undefined ? -1 : nonnegative(o.end);
+    const floor = positive(o.pitchFloor ?? 75);
+    const ceiling = positive(o.pitchCeiling ?? 600);
+    if ((low === 0) !== (high === 0) || low > high || (end >= 0 && end < start) || floor >= ceiling) {
+      throw new RangeError('Provide an ordered pitch range, both speaker bounds and an ordered interval.');
+    }
+    const [lowHz, highHz, reference] = JSON.parse(this.exports.analyze_tone_meta_json(positive(sampleRate), floor, ceiling,
+      nonnegative(o.timeStep ?? 0), low, high, start, end, integer(o.count ?? 0, 0, 1000000)));
+    const raw = this.readOutMatrixF64();
+    const get = (i: number) => Number.isNaN(raw[i]!) ? null : raw[i]!;
+    const points: ToneContour['points'] = [];
+    for (let i = 0; i < raw.length; i += 6) {
+      points.push({ time: raw[i]!, frequency: get(i + 1), semitones: get(i + 2),
+        z: get(i + 3), normalized: get(i + 4), level: get(i + 5) });
+    }
+    return { low: lowHz, high: highHz, reference, points };
+  }
+
+  /** Closed-end Euclidean DTW of two flat row-major sequences. */
+  dtw(a: SampleArray, b: SampleArray, o: DtwOptions = {}): DtwResult {
+    const dims = integer(o.dimensions ?? 1, 1);
+    const radius = o.radius === undefined ? -1 : integer(o.radius, 0);
+    const limit = integer(o.maxCells ?? 16000000, 1);
+    if (!a.length || !b.length || a.length % dims || b.length % dims) {
+      throw new RangeError('DTW requires complete, non-empty feature rows.');
+    }
+    if (Math.max(a.length, b.length) / dims > limit) throw new RangeError('DTW exceeds maxCells.');
+    this.exports.alloc_dtw(a.length, b.length);
+    for (const [side, row] of [a, b].entries()) {
+      if (!this.ensureStaging()) {
+        for (let i = 0; i < row.length; i++) this.exports.set_dtw_value(side, i, row[i]!);
+        continue;
+      }
+      const buf = this.stagingF64!;
+      for (let i = 0; i < row.length; i += buf.length) {
+        const n = Math.min(buf.length, row.length - i);
+        if (row instanceof Float64Array || row instanceof Float32Array) {
+          buf.set(row.subarray(i, i + n));
+        } else {
+          for (let j = 0; j < n; j++) buf[j] = row[i + j]!;
+        }
+        this.exports.copy_dtw_f64_from_staging(side, i, n);
+      }
+    }
+    const cost = this.exports.align_dtw(dims, radius, limit);
+    if (!Number.isFinite(cost)) throw new RangeError('Check DTW features, radius and maxCells.');
+    const pairs = this.readOutI32();
+    const path: DtwResult['path'] = [];
+    for (let i = 0; i < pairs.length; i += 2) path.push([pairs[i]!, pairs[i + 1]!]);
+    return { cost, distance: cost / path.length, path };
+  }
+
+  analyzeTextGridBatch(inputs: readonly TextGridInput[], options: TextGridAnalysisOptions = {}): TextGridBatchResult[] {
+    return inputs.map(({ id, samples, sampleRate, textGrid, options: local }) => {
+      try {
+        const segments = this.analyzeTextGridSegments(samples, positive(sampleRate), textGrid, { ...options, ...local });
+        return { id, segments };
+      } catch (e) {
+        return { id, error: e instanceof Error ? e.message : String(e) };
+      }
+    });
+  }
+
   /** Parse a Praat `.TextGrid` string and summarize acoustic segments on the active WASM sample buffer. */
   analyzeActiveTextGridSegments(
     sampleRate: number,
     textGridSource: string,
     options: TextGridAnalysisOptions = {},
   ): SegmentSummary[] {
-    const json = this.exports.analyze_textgrid_json(
+    const trajectory = options.trajectoryPoints ?? [0.2, 0.5, 0.8];
+    if (trajectory.some(x => !Number.isFinite(x) || x < 0 || x > 1)) {
+      throw new RangeError('Trajectory positions must be in [0, 1].');
+    }
+    const args = [
       sampleRate,
       textGridSource,
       options.tierName ?? '',
@@ -1221,7 +1470,12 @@ export class NganEngine {
       options.maxNumFormants ?? 5,
       options.maxFormantFreq ?? 5500.0,
       options.useFormantTracking ? 1 : 0,
-    );
+    ] as const;
+    const custom = options.trajectoryPoints || options.skipEmpty === false || options.energyIntensity === false;
+    const json = custom
+      ? this.exports.analyze_textgrid_v2_json(...args, trajectory.join(' '),
+          options.skipEmpty === false ? 0 : 1, options.energyIntensity === false ? 0 : 1)
+      : this.exports.analyze_textgrid_json(...args);
     const parsed = JSON.parse(json) as {
       segments?: SegmentSummary[];
       error?: string;

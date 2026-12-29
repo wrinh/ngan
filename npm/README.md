@@ -45,6 +45,43 @@ if (result.spectrogram) {
 }
 ```
 
+## Speech analysis and corpus workflows
+
+The methods below run on `NganEngine`. The same calls on `NganWorkerPool` return promises. Pass mono PCM and a sample rate in Hz. All times are seconds.
+
+```ts
+const { intervals, textGrid } = ngan.detectSilences(samples, sampleRate, {
+  thresholdDb: -25, minSilence: 0.1, minSounding: 0.1, silentLabel: '',
+});
+const batch = ngan.analyzeTextGridBatch([
+  { id: 'take-1', samples, sampleRate, textGrid },
+], { tierName: 'silences', skipEmpty: true, trajectoryPoints: [0.1, 0.5, 0.9] });
+
+const activity = ngan.detectSpeechActivity(samples, sampleRate);
+const path = ngan.analyzeFormantPath(samples, sampleRate, {
+  middleCeiling: 5500, steps: 4, coefficients: [3, 3, 3, 3],
+  stressWeight: 1, stressWindow: 0.035, stressPower: 1.25, intensityStepDb: 5,
+});
+const lpc = ngan.analyzeLpc(samples, sampleRate, { order: 16 });
+const spectrum = ngan.analyzeSpectrum(samples, sampleRate);
+const cepstrum = ngan.analyzeCepstrum(samples, sampleRate);
+const changed = ngan.changeGender(samples, sampleRate, {
+  formantShiftRatio: 1.15, pitchMedian: 190, pitchRangeFactor: 0.8, durationFactor: 1,
+});
+
+const tone = ngan.analyzeTone(samples, sampleRate, { lowHz: 90, highHz: 350, count: 11 });
+const alignment = ngan.dtw([1, 2, 4, 5], [1, 2, 2, 4, 5], { radius: 2 });
+```
+
+- `detectSilences` returns contiguous intervals and a long-format Praat TextGrid. It measures energy after an 80–8000 Hz Hann band filter. The threshold is negative dB relative to peak intensity. Noise can be marked sounding. Zero input and clips too short for one intensity frame are marked silent.
+- `detectSpeechActivity` defaults to Praat's long-term spectral flatness (`mode: 'praat'`, 70–6000 Hz, 10 ms steps, 100 ms short window, 300 ms long window, flatness threshold −10 and intensity threshold −35 dB). `intervals` holds the combined decision, and `tiers` / `textGrid` include `union`, `silences` and `VAD`; set `thresholdDb` to −50 or below for the spectral tier alone. For non-stationary or strongly varying background noise (amplitude-modulated noise, shifting colored noise, impulsive knocks, or quiet speech alongside loud noise bursts), pass `{ mode: 'adaptive' }` to enable gain-normalized spectral-shape flatness, coherent whitened periodicity anchors, local subband noise-floor tracking and speech-anchored intensity gating.
+- `analyzeTextGridBatch` keeps one result per input in order. Each contains `id` and either `segments` or `error`. Each input can override shared settings via `options`. By default all interval tiers are analyzed, blank labels are skipped, and mean intensity is energy-weighted. Each segment includes F0 statistics, voiced fraction, F1–F3, intensity and sampled trajectories. Use `energyIntensity: false` for the arithmetic mean in dB.
+- `analyzeFormantPath` evaluates ceilings `middleCeiling * exp(i * stepSize)` for i from −steps through +steps. The highest must fit below or at Nyquist. The default 5500 Hz, 0.05 step and four steps on each side fit 16 kHz audio. `path` indexes `candidates` from zero. `selected` contains the corresponding frames. The default search combines F/B, frequency change, ceiling change and bandwidth-weighted Legendre fit stress. The `coefficients` array sets the number of coefficients per track including the constant. A value of 3 fits a quadratic. `stress[candidate][frame]` is null for an undefined or disabled fit. `intensityWeights` has the same layout. Zero `stressWeight` disables fitting and zero `intensityStepDb` disables modulation. `pathMode: 'praat'` reproduces Praat 7.0's repeated frame cost and maximum terminal selection. For the earlier search, use `{ pathMode: 'minimum', stressWeight: 0, intensityStepDb: 0 }`. Set `findPath: false` for the initial middle candidate.
+- LPC coefficients omit the leading 1 of the error filter. A silent frame has zero gain and no coefficients. Complex spectrum bin k corresponds to k × `df` Hz in Pa s. Signed cepstrum sample k corresponds to k × `dq` seconds.
+- `changeGender` returns a new mono Float64Array at the original rate. A zero `pitchMedian` preserves the measured median. A zero `pitchRangeFactor` flattens voiced targets. The TD-PSOLA duration multiplier `formantShiftRatio * durationFactor` must be in [0.1, 10]. Voiced grains use independent left and right widths. Unvoiced spans use Praat's MT19937-64 randomized 8–12 ms hops seeded deterministically via `seed` (default `5489`, matching Praat's `random_initializeWithSeedUnsafelyButPredictably(seed)`). A final voiced analysis margin is extrapolated. Sample counts are rounded once at the output rate.
+- `analyzeTone` uses AC pitch. Supply both speaker bounds or omit both to use voiced extrema. The geometric mean reference and population log-F0 z-scores use the whole recording. Use `start`, `end` and `count` for a fixed-length contour. With no count the original frames are retained. Unvoiced measurements are null. `normalizeF0` clips log-frequency position to [0, 1]. `fiveLevel` takes the ceiling of five times this position, with a minimum of 1. A constant range maps to level 3. On the engine, `analyzeActiveTone(sampleRate, options)` reuses the last uploaded recording.
+- `dtw` accepts two flat row-major vectors, including concatenated MFCC rows with `dimensions` set to the number of coefficients per row. Choose how to handle missing measurements before alignment. `radius` limits |i−j| and must cover the length difference. The default budget is 16 million visited cells. `path` contains zero-based frame pairs, `cost` sums Euclidean distances and `distance` divides that sum by path length.
+
 ## Worker Pool, Intermediate Reuse & Long-Audio Chunked Analysis (`createNganWorkerPool` / `createNganWorker`)
 
 Offload heavy acoustic analysis or multi-minute / multi-hour recordings onto a **Worker Pool** (compiles the WasmGC module once and shares it across workers, executes chunks and independent analysis groups in parallel, and automatically reuses intermediate results within dependent groups such as `pitch + harmonicity + voiceReport`, `formants + cpps`, and `melSpectrogram + barkSpectrogram + mfcc`):
@@ -186,6 +223,8 @@ Sessions created with `createNgan()` or `loadNganWasm()` reuse the compiled modu
 From the repository root, build the SDK, install the test browsers with `node npm/node_modules/playwright/cli.js install chromium firefox webkit`, then run `npm --prefix npm run test:browser`. Set `NGAN_BROWSER` to one engine name for a single run. Tests serve local build outputs on loopback and exercise WASM, Worker Pool, decoding and AudioWorklet. Windows WebKit builds without Web Audio skip the two audio tests. Linux CI requires them.
 
 For repeatable Node/WASM timings, run `npm --prefix npm run bench` after building. To interleave a second build, append `-- /absolute/path/to/previous/dist/index.js`. Both builds analyze the same five-second synthetic waveform. The default CPPS and Burg algorithms changed after v0.5.0, so compare matching algorithms when assessing optimization work. Browser tests also report warm combined timings on the 512 ms reference clip.
+
+The browser suite measures FormantPath and Change gender on the 512 ms glide and both detectors on a one-second padded clip. It reports median, p90 and real-time factor after three warmup rounds and eleven timed rounds. Measurements include sample upload and result decoding. Set `NGAN_BROWSER_BASELINE` to an absolute path to a trusted previous SDK dist directory to interleave both versions. The old SDK may implement fewer features. Timings are diagnostic and have no fixed machine-specific thresholds.
 
 ## Historical v0.5.0 browser performance (Microsoft Edge 159, V8 WasmGC + SIMD)
 

@@ -345,8 +345,162 @@ export interface SegmentSummary {
   trajectory: SegmentTrajectoryPoint[];
 }
 
+export interface Spectrum {
+  df: number;
+  real: Float64Array;
+  imaginary: Float64Array;
+}
+
+export interface Cepstrum {
+  dq: number;
+  values: Float64Array;
+}
+
+export interface LpcOptions {
+  order?: number;
+  windowLength?: number;
+  timeStep?: number;
+  preEmphasisFrom?: number;
+}
+
+export interface Lpc {
+  sampleRate: number;
+  t1: number;
+  dt: number;
+  frames: { time: number; coefficients: Float64Array; gain: number }[];
+}
+
+export interface FormantPathOptions extends Pick<FormantOptions,
+  'timeStep' | 'maxNumFormants' | 'windowLength' | 'preEmphasisFrom'> {
+  middleCeiling?: number;
+  steps?: number;
+  stepSize?: number;
+  findPath?: boolean;
+  tracks?: number;
+  qWeight?: number;
+  frequencyWeight?: number;
+  ceilingWeight?: number;
+  stressWeight?: number;
+  stressWindow?: number;
+  stressPower?: number;
+  /** Per-track Legendre coefficient counts, overriding tracks. */
+  coefficients?: readonly number[];
+  intensityStepDb?: number;
+  pathMode?: 'praat' | 'minimum';
+}
+
+export interface FormantPath {
+  ceilings: number[];
+  candidates: FormantTier[];
+  /** Candidate-major fit stress. Missing or disabled fits are null. */
+  stress: (number | null)[][];
+  intensityWeights: number[][];
+  /** One zero-based candidate index per frame. */
+  path: Int32Array;
+  selected: FormantTier;
+}
+
+export interface SilenceOptions {
+  pitchFloor?: number;
+  timeStep?: number;
+  thresholdDb?: number;
+  minSilence?: number;
+  minSounding?: number;
+  silentLabel?: string;
+  soundingLabel?: string;
+}
+
+export interface SilenceResult {
+  textGrid: string;
+  intervals: { xmin: number; xmax: number; text: string }[];
+}
+
+export interface SpeechActivityOptions extends Omit<SilenceOptions, 'pitchFloor'> {
+  longWindow?: number;
+  shortWindow?: number;
+  minFrequency?: number;
+  maxFrequency?: number;
+  flatnessThreshold?: number;
+  /**
+   * `'praat'` (default) matches Praat's fixed-threshold LTSF.
+   * `'adaptive'` adds gain-normalized spectral-shape flatness, coherent whitened
+   * periodicity anchors and local noise-floor tracking for varying background noise.
+   */
+  mode?: 'praat' | 'adaptive';
+}
+
+export interface SpeechActivityResult extends SilenceResult {
+  tiers: { name: string; intervals: SilenceResult['intervals'] }[];
+}
+
+export interface ChangeGenderOptions {
+  pitchFloor?: number;
+  pitchCeiling?: number;
+  formantShiftRatio?: number;
+  pitchMedian?: number;
+  pitchRangeFactor?: number;
+  durationFactor?: number;
+  /** Non-negative safe integer seed for Praat's MT19937-64 8–12 ms unvoiced hops (default `5489`). */
+  seed?: number;
+}
+
+export interface ToneOptions {
+  pitchFloor?: number;
+  pitchCeiling?: number;
+  timeStep?: number;
+  lowHz?: number;
+  highHz?: number;
+  start?: number;
+  end?: number;
+  count?: number;
+}
+
+export interface TonePoint {
+  time: number;
+  frequency: number | null;
+  semitones: number | null;
+  z: number | null;
+  normalized: number | null;
+  level: number | null;
+}
+
+export interface ToneContour {
+  low: number | null;
+  high: number | null;
+  reference: number | null;
+  points: TonePoint[];
+}
+
+export interface DtwOptions {
+  /** Columns per frame in each flattened, row-major sequence. */
+  dimensions?: number;
+  radius?: number;
+  maxCells?: number;
+}
+
+export interface DtwResult {
+  cost: number;
+  distance: number;
+  path: [number, number][];
+}
+
+export interface TextGridInput {
+  id: string;
+  samples: SampleArray;
+  sampleRate: number;
+  textGrid: string;
+  options?: TextGridAnalysisOptions;
+}
+
+export type TextGridBatchResult =
+  | { id: string; segments: SegmentSummary[]; error?: never }
+  | { id: string; error: string; segments?: never };
+
 /** Options for segment summarization with a Praat `.TextGrid`. */
 export interface TextGridAnalysisOptions {
+  trajectoryPoints?: readonly number[];
+  skipEmpty?: boolean;
+  energyIntensity?: boolean;
   tierName?: string;
   minPitch?: number;
   pitchFloor?: number;
@@ -970,6 +1124,29 @@ export interface NganWasmExports extends WebAssembly.Exports {
     fmin: number,
     fmax: number,
   ): string;
+  analyze_spectrum(fs: number, cepstrum: number): number;
+  analyze_lpc(fs: number, order: number, window: number, dt: number, pre: number): void;
+  analyze_formant_path_json(fs: number, middle: number, steps: number, step: number,
+    dt: number, window: number, number: number, pre: number, find: number,
+    tracks: number, q: number, frequency: number, ceiling: number,
+    stressWeight: number, stressWindow: number, power: number, intensityDb: number,
+    coefficients: string, praatPath: number): string;
+  detect_speech_activity_json(fs: number, dt: number, long: number, short: number,
+    low: number, high: number, flatness: number, threshold: number, silence: number,
+    sounding: number, silentLabel: string, soundingLabel: string, adaptive: number): string;
+  detect_silences_json(fs: number, floor: number, dt: number, threshold: number,
+    silence: number, sounding: number, silentLabel: string, soundingLabel: string): string;
+  change_gender(fs: number, floor: number, ceiling: number, ratio: number,
+    median: number, range: number, duration: number, seed: number): number;
+  analyze_tone_meta_json(fs: number, floor: number, ceiling: number, dt: number,
+    low: number, high: number, start: number, end: number, count: number): string;
+  alloc_dtw(a: number, b: number): void;
+  copy_dtw_f64_from_staging(side: number, offset: number, count: number): number;
+  set_dtw_value(side: number, index: number, value: number): void;
+  align_dtw(dimensions: number, radius: number, maxCells: number): number;
+  analyze_textgrid_v2_json(fs: number, textGrid: string, tier: string, minPitch: number,
+    floor: number, ceiling: number, number: number, max: number, tracking: number,
+    trajectory: string, skipEmpty: number, energy: number): string;
   analyze_textgrid_json(
     fs: number,
     textgridSrc: string,

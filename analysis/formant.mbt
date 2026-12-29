@@ -123,43 +123,40 @@ fn formants_core(
           for k in 0..<=order {
             coeffs[k] = a[order - k]
           }
-          let roots = @math.poly_roots(coeffs)
-          for z in roots {
-            if z.im > 0.0 {
-              let mut r = z.abs()
-              if r > 0.0 && r < 1.0e-12 {
-                continue // pole at the origin carries no formant
-              }
-              // Reflect poles outside the unit circle back inside
-              // (Praat's Roots_fixIntoUnitCircle keeps the angle).
-              if r > 1.0 {
-                r = 1.0 / r
-              }
-              let f = @math.abs(z.arg()) * nyquist / @math.PI
-              if f >= 50.0 && f <= nyquist - 50.0 {
-                formants.push({
-                  frequency: f,
-                  // Praat takes the log of the squared modulus of the pole.
-                  bandwidth: -@math.ln(r) * fs / @math.PI,
-                })
-              }
-            }
-          }
-          formants.sort_by(fn(p, q) {
-            if p.frequency < q.frequency {
-              -1
-            } else if p.frequency > q.frequency {
-              1
-            } else {
-              0
-            }
-          })
+          collect_formants(coeffs, nyquist, formants)
         }
       }
     }
     frames.push({ time: t, formants, })
   }
   { t1, dt, frames, }
+}
+
+///|
+fn collect_formants(
+  coeffs : FixedArray[Double],
+  nyquist : Double,
+  formants : Array[@types.FormantValue],
+) -> Unit {
+  let fs = 2.0 * nyquist
+  for z in @math.poly_roots(coeffs) {
+    if z.im <= 0.0 {
+      continue
+    }
+    let mut r = z.abs()
+    if r < 1.0e-12 {
+      continue
+    }
+    // Praat reflects poles into the unit circle without changing their angles.
+    if r > 1.0 {
+      r = 1.0 / r
+    }
+    let f = @math.abs(z.arg()) * nyquist / @math.PI
+    if f >= 50.0 && f <= nyquist - 50.0 {
+      formants.push({ frequency: f, bandwidth: -@math.ln(r) * fs / @math.PI, })
+    }
+  }
+  formants.sort_by((p, q) => p.frequency.compare(q.frequency))
 }
 
 ///|

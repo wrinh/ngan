@@ -193,6 +193,12 @@ fn intensity_core(
     }
     w
   }
+  // Interior frames share exactly the same denominator. Keep its
+  // summation order identical to the clipped-edge loop.
+  let mut full_weight = 0.0
+  for w in window {
+    full_weight += w
+  }
   let centre = half // window centre index
   let dur = nx.to_double() / sample_rate
   guard short_term_analysis(dur, physical_window, dt, span?) is Some(sa) else {
@@ -227,11 +233,19 @@ fn intensity_core(
     }
     let mut sumxw = 0.0
     let mut sumw = 0.0
-    for j in left..<=right {
-      let v = samples[j] - mean
-      let w = window[w_from + j - left]
-      sumxw += v * v * w
-      sumw += w
+    if right - left + 1 == nwin {
+      sumw = full_weight
+      for j in 0..<nwin {
+        let v = samples[left + j] - mean
+        sumxw += v * v * window[j]
+      }
+    } else {
+      for j in left..<=right {
+        let v = samples[j] - mean
+        let w = window[w_from + j - left]
+        sumxw += v * v * w
+        sumw += w
+      }
     }
     let rel = if sumw > 0.0 {
       sumxw / sumw / 4.0e-10 // E / P0^2 with P0 = 2e-5 Pa

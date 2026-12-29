@@ -7,6 +7,7 @@ import { createServer } from 'node:http';
 import { existsSync } from 'node:fs';
 import { readFile } from 'node:fs/promises';
 import { fileURLToPath } from 'node:url';
+import { join } from 'node:path';
 
 // Respect the Playwright environment and support a repository-local
 // browser install. The library resolves its cache at import time.
@@ -16,6 +17,7 @@ if (!process.env.PLAYWRIGHT_BROWSERS_PATH && existsSync(localCache)) {
 }
 const { chromium, firefox, webkit } = await import('playwright');
 const browsers = { chromium, firefox, webkit };
+const baseline = process.env.NGAN_BROWSER_BASELINE;
 const names = process.env.NGAN_BROWSER ? [process.env.NGAN_BROWSER] : Object.keys(browsers);
 
 // The browser loads the actual published ESM, Worker entry point, WASM
@@ -26,9 +28,10 @@ const server = createServer(async (req, res) => {
     res.end('<!doctype html><title>ngan SDK</title>');
     return;
   }
-  if (/^\/(dist\/[\w-]+\.(js|wasm)|test\/fixtures\/[\w-]+\.(json|s16le))$/.test(req.url)) {
+  const oldFile = baseline && /^\/baseline\/([\w-]+\.(?:js|wasm))$/.exec(req.url);
+  if (oldFile || /^\/(dist\/[\w-]+\.(js|wasm)|test\/fixtures\/[\w-]+\.(json|s16le))$/.test(req.url)) {
     try {
-      const data = await readFile(new URL('..' + req.url, import.meta.url));
+      const data = await readFile(oldFile ? join(baseline, oldFile[1]) : new URL('..' + req.url, import.meta.url));
       res.setHeader('Content-Type', req.url.endsWith('.js') ? 'text/javascript' :
         req.url.endsWith('.wasm') ? 'application/wasm' : 'application/octet-stream');
       res.end(data);
@@ -81,6 +84,108 @@ for (const name of names) {
       });
       for (const [i, limit] of [0.05, 1e-6, 1e-8, 1e-4].entries())
         assert.ok(diff[i] <= limit, 'measurement errors ' + diff.join(', '));
+    });
+
+    await t.test('extended features and ordered TextGrid jobs in real workers', async () => {
+      const result = await page.evaluate(async () => {
+        const pool = await sdk.createNganWorkerPool({ poolSize: 2 });
+        try {
+          const fs = 16000;
+          const vad = await pool.detectSilences(signal, fs);
+          const activity = await pool.detectSpeechActivity(signal, fs);
+          if (activity.tiers.length !== 3 || activity.intervals.at(-1).xmax !== signal.length / fs) {
+            throw new Error('Incomplete speech activity TextGrid');
+          }
+          let s = 1234;
+          const modNoise = Float64Array.from({ length: fs }, (_, i) => {
+            s = (Math.imul(s, 1664525) + 1013904223) >>> 0;
+            const env = 0.1 + 0.9 * (0.5 + 0.5 * Math.sin((2 * Math.PI * 2 * i) / fs));
+            return 0.05 * env * (s / 2147483648 - 1);
+          });
+          const adaptiveNoise = await pool.detectSpeechActivity(modNoise, fs, { mode: 'adaptive' });
+          if (adaptiveNoise.intervals.length !== 1 || adaptiveNoise.intervals[0].text !== 'non-speech') {
+            throw new Error('Adaptive VAD flagged modulated noise');
+          }
+          const voiceAlt = await pool.changeGender(signal, fs, {
+            durationFactor: 1.25, pitchMedian: 200, seed: 42,
+          });
+          const item = { samples: signal, sampleRate: fs, textGrid: vad.textGrid };
+          const [rows, path, tone, lpc, spectrum, cepstrum, voice, alignment] = await Promise.all([
+            pool.analyzeTextGridBatch([{ ...item, id: 'a' }, { ...item, id: 'b', textGrid: 'bad' },
+              { ...item, id: 'c' }], { trajectoryPoints: [0.25, 0.75] }),
+            pool.analyzeFormantPath(signal, fs, { steps: 1 }),
+            pool.analyzeTone(signal, fs, { count: 3 }),
+            pool.analyzeLpc(signal, fs),
+            pool.analyzeSpectrum(signal, fs),
+            pool.analyzeCepstrum(signal, fs),
+            pool.changeGender(signal, fs, { durationFactor: 1.25, pitchMedian: 200 }),
+            pool.dtw([1, 2, 3], [1, 1, 2, 3], { radius: 1 }),
+          ]);
+          if (voiceAlt.length !== voice.length || voiceAlt.every((v, i) => v === voice[i])) {
+            throw new Error('Change gender seed did not vary unvoiced hops');
+          }
+          return [rows.map(r => [r.id, r.segments?.[0].trajectory.length ?? !!r.error]),
+            path.candidates.length, path.selected.frames.length, path.path instanceof Int32Array,
+            typeof tone.reference, tone.points.map(p => p.level), lpc.frames[0].coefficients.length,
+            spectrum.real.length, cepstrum.values.length, voice.length, alignment.cost];
+        } finally {
+          await pool.terminate();
+        }
+      });
+      assert.deepEqual(result, [[['a', 2], ['b', true], ['c', 2]], 3, 93, true,
+        'number', [1, null, 5], 16, 4097, 4097, 10240, 0]);
+    });
+
+    await t.test('FormantPath, silence detection, LTSF and Change gender timings', async t => {
+      const data = await page.evaluate(async compare => {
+        const ref = await (await fetch('/test/fixtures/praat7-features.json')).json();
+        const old = compare ? await (await import('/baseline/index.js')).createNgan() : null;
+        const fs = 16000;
+        const padded = new Float64Array(fs);
+        padded.set(signal, 4000);
+        const path = ngan.analyzeFormantPath(signal, fs);
+        const diff = Math.max(...ref.selected.map((hz, i) =>
+          Math.abs(path.selected.frames[i].formants[0].frequency - hz)));
+        const vad = ngan.detectSpeechActivity(padded, fs);
+        const timings = [];
+        // Batch fast calls for coarse browser clocks. Alternate builds to
+        // reduce warmup and scheduling bias. Each call uploads its input.
+        for (const [method, input, repeats, options] of [
+          ['analyzeFormantPath', signal, 1, {}],
+          ['detectSilences', padded, 8, {}],
+          ['detectSpeechActivity', padded, 4, {}],
+          ['changeGender', signal, 4, { pitchMedian: 200, pitchRangeFactor: 0, durationFactor: 1.25 }],
+        ]) {
+          const runs = [{ engine: ngan, times: [] }];
+          if (old && old[method]) runs.push({ engine: old, times: [] });
+          for (let i = -3; i < 11; i++) {
+            for (const run of runs) {
+              const start = performance.now();
+              let result;
+              for (let k = 0; k < repeats; k++) result = run.engine[method](input, fs, options);
+              const elapsed = (performance.now() - start) / repeats;
+              if (i >= 0) run.times.push(elapsed);
+              if ((result.path?.length ?? result.intervals?.length ?? result.length) < 1) {
+                throw new Error('Empty ' + method);
+              }
+            }
+            runs.reverse();
+          }
+          for (const { engine, times } of runs) {
+            times.sort((a, b) => a - b);
+            timings.push({ method, build: engine === ngan ? 'current' : 'baseline',
+              median: times[5], p90: times[9], seconds: input.length / fs });
+          }
+        }
+        return { timings, diff, boundary: vad.intervals[1].xmin, stress: path.stress[4][8] };
+      }, Boolean(baseline));
+      assert.ok(data.diff < 0.05, 'selected F1 error ' + data.diff);
+      assert.ok(Math.abs(data.boundary - 0.21) < 1e-9);
+      assert.ok(Math.abs(data.stress - 61.819285929673576) < 1e-4);
+      for (const { method, build, median, p90, seconds } of data.timings) {
+        assert.ok(Number.isFinite(p90) && p90 >= median && median > 0);
+        t.diagnostic(`${build} ${method} (${seconds}s) median ${median.toFixed(3)} ms, p90 ${p90.toFixed(3)} ms, ${(1000 * seconds / median).toFixed(1)}x real time`);
+      }
     });
 
     // The Windows port of Playwright WebKit ships without Web Audio.

@@ -22,6 +22,12 @@
 | `@ngan.point_process_cc` | `To PointProcess (periodic, cc)...` | Cross-correlation glottal pulse extraction |
 | `@ngan.jitter` / `shimmer` / `voice_breaks` / `voice_report` | `Voice report...` | Local/RAP/PPQ5/DDP jitter, local/dB/APQ3/5/11/DDA shimmer, unvoiced fraction & voice breaks |
 | `@ngan.formants` | `To Formant (burg)...` | Gaussian window + Burg LPC + polynomial roots |
+| `@ngan.formant_path` | `To FormantPath (burg)...` | Common-grid candidates with optional path search |
+| `@ngan.detect_silences` | `To TextGrid (silences)...` | Hann passband, relative intensity threshold, minimum durations |
+| `@ngan.detect_speech_activity` | `To TextGrid (speech activity, LTSF)...` | Long-term spectral flatness with optional intensity gating |
+| `@ngan.lpc_burg` | `To LPC (burg)...` | Windowed predictor coefficients and residual energy |
+| `@ngan.spectrum` / `spectrum_to_cepstrum` | `To Spectrum (fast)` / `To Cepstrum` | Complex FFT and signed real cepstrum |
+| `@ngan.change_gender` | `Change gender...` | Sampling-rate shift, pitch and duration correction by TD-PSOLA |
 | `@ngan.track_formants` | `Formant: Track...` | Viterbi dynamic-programming formant trajectory tracker |
 | `@ngan.spectrogram` | `To Spectrogram...` | Gaussian-windowed FFT power spectrogram (Pa²/Hz) |
 | `@ngan.mel_spectrogram` / `bark_spectrogram` | `To MelSpectrogram...` / `To BarkSpectrogram...` | Mel triangular & Bark Sekey–Hanson auditory filterbanks (dB SPL) |
@@ -267,6 +273,31 @@ ngan
 └── cmd/main              # demo executable
 ```
 
+## Tone contours, alignment and corpus analysis
+
+```mbt check
+///|
+test {
+  let x = FixedArray::make(4000, 0.0)
+  let fs = 16000.0
+  let grid = @ngan.detect_silences(x, sample_rate=fs)
+  let batch = @ngan.analyze_textgrid_batch([
+    ("sample", x, fs, @ngan.to_textgrid_string(grid)),
+  ])
+  assert_true(batch[0].1 is Ok([row]) && row.label == "silent")
+  let pitch = @ngan.pitch_ac(x, sample_rate=fs)
+  let tone = @ngan.tone_contour(pitch, count=11)
+  assert_true(tone.points[0].level is None)
+  assert_true(@ngan.five_level(200.0, 100.0, 400.0) == Some(3))
+  let match_result = @ngan.dtw([1.0, 2.0], [1.0, 1.0, 2.0], radius=1).unwrap()
+  assert_true(match_result.cost == 0.0)
+}
+```
+
+`tone_contour` normalizes voiced log F0 against the full tier or explicit speaker bounds. Each point includes the frequency, semitones relative to the geometric mean, population z-score, normalized position and five-level value. Unvoiced points stay missing. `dtw` accepts flattened feature rows with `dimensions` columns and returns a closed, zero-based path, cumulative Euclidean cost and mean cost per step. `analyze_textgrid_batch` preserves input order and returns a separate result or parse error per recording.
+
+The [SDK guide](npm/README.md#speech-analysis-and-corpus-workflows) covers the corresponding engine and Worker methods. The new methods operate on whole recordings or explicitly supplied sequences.
+
 ## Praat parity notes
 
 Where the original engine specification and the Praat sources disagree, ngan follows **Praat's behavior**, specifically:
@@ -277,6 +308,10 @@ Where the original engine specification and the Praat sources disagree, ngan fol
 - **Autocorrelation normalization**: `rx = (ra(tau)/ra(0)) / (rw(tau)/rw(0))` — both the sound and the window autocorrelations are normalized at zero lag, then peak refinement maximizes the Hanning-tapered sinc interpolation of Boersma (1993) eq. (22) via Brent's method (`min(70, halfWindow - 1 - tau)` taps for `AC_HANNING` / `FCC_NORMAL` matching Praat's `SINC70`, and up to `min(500, halfWindow - 1 - tau)` taps for `AC_GAUSS`).
 - **Filtered AC pitch (Praat 6.4+)**: applies Praat's Gaussian frequency-domain attenuation filter (`attenuation_at_top` at `pitch_ceiling`) prior to autocorrelation, with Praat 6.4+ default thresholds (`50–800 Hz`, `voicing_threshold = 0.50`, `silence_threshold = 0.09`, `octave_cost = 0.055`) and optional 6-period Gaussian `very_accurate` mode.
 - **Unvoiced hypothesis**: Praat's silence-aware strength `voicing_threshold + max(0, 2 - intensity / (silence_threshold / (1 + voicing_threshold)))`, and jump / switch costs scaled by `0.01 / dt`.
+- **FormantPath** uses the middle ceiling's time grid for all Burg candidates. Set `find_path=false` for Praat's initial middle selection. The default search follows Praat 7.0 Path finder, including its extra unmodulated cost after the first frame and maximum final-column selection. Set `praat_path=false` for minimum accumulated cost. The local stress uses bandwidth-weighted Legendre fits with a 35 ms window, three coefficients for each of four tracks and power 1.25. A one-sided Jacobi SVD uses a relative cutoff of 1e-5. LPC gain controls the sigmoid intensity weight (5 dB step). Missing fits contribute zero stress cost and are reported as `None`.
+- **Silence detection** uses a threshold relative to the parabolically interpolated intensity maximum. The SDK marks a digitally silent recording or one too short to measure as silent.
+- **Speech activity** uses a Hanning spectrogram, 100 ms power averaging and 300 ms trailing flatness by default (`adaptive=false` / `mode: 'praat'`), matching Praat 7.0's LTSF. The combined, intensity and spectral decisions are returned as separate TextGrid tiers; use `threshold_db=-50.0` for the spectral decision alone. For strongly varying or non-stationary background noise, enable `adaptive=true` (`mode: 'adaptive'`), which combines gain-normalized spectral-shape flatness, 3-frame coherent whitened periodicity anchors, local subband noise-floor tracking and speech-anchored intensity gating.
+- **Change gender** uses asymmetric, pulse-limited Hann grains, additive overlap, Praat's MT19937-64 randomized 8–12 ms unvoiced hops (deterministic default `seed=5489`, configurable via `seed`), and depth-10 sinc resampling. The engine extends a final voiced pulse across a missing analysis margin and rounds the requested output length once.
 - **Formant poles**: only the 50 Hz DC/Nyquist safety margins are applied; poles outside the unit circle are reflected back in (Praat's `Roots_fixIntoUnitCircle`).
 - **Frames**: analyzers use Praat's `Sampled_shortTermAnalysis` — `floor((duration - window) / dt) + 1` frames fitted symmetrically, first frame at `mid - 0.5 * n * dt + 0.5 * dt`.
 - **Spectrogram** (`To Spectrogram...`): Gaussian window spanning `2 * window_length` with Praat's exact `(exp(-48 p^2) - exp(-12)) / (1 - exp(-12))` shape, 8x oversampling limits, frequency steps snapped to whole FFT bins, band power `sum |X_k|^2 / sum w^2 / bin_width` in Pa²/Hz, and first band centred at `0.5 * (df - fft_bin_width)`.
@@ -290,6 +325,8 @@ Where the original engine specification and the Praat sources disagree, ngan fol
 ## Accuracy & Browser Benchmark
 
 CI compares the SDK with [frozen Praat 6.1.38 outputs](npm/test/fixtures/) for AC/CC pitch, voicing, HNR, intensity, Burg F1 and bandwidth, spectrogram power and spectral centroid. After building the SDK, run `npm --prefix npm run test:praat` for these checks alone. [The tests](npm/test/praat.test.mjs) specify tolerances in physical units. To deliberately update the reference, run `python3 npm/scripts/generate-praat-reference.py` with Python 3.12, NumPy 2.3.5 and praat-parselmouth 0.4.7 and review the changes. Routine tests need no Python installation.
+
+[Extended Praat 7.0 checkpoints](npm/test/fixtures/praat7-features.json) cover Burg LPC, complex spectrum, signed cepstrum, FormantPath F/B, stress, middle-track F1 and bandwidth, two full paths, silence and LTSF boundaries, and Change gender length, voiced RMS and median pitch. Regenerate with `praat --utf8 --run npm/scripts/praat7-features.praat > npm/test/fixtures/praat7-features.json`.
 
 [Praat 7.0 fixtures](npm/test/fixtures/praat7.json) also cover all detected Burg frequencies and bandwidths at default settings, six shimmer measures, CPPS fits and every MFCC coefficient on the test clips. To regenerate with Praat 7.0, run `praat --utf8 --run npm/scripts/praat7.praat > npm/test/fixtures/praat7.json` from the repository root. Keep the two signed little-endian PCM files unchanged.
 

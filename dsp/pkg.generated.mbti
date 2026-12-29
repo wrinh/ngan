@@ -18,7 +18,7 @@ pub fn kaiser_window(Int32, beta~ : Double) -> FixedArray[Double]
 
 pub fn next_pow2(Int32) -> Int32
 
-pub fn praat_resample(FixedArray[Double], fs_in~ : Double, fs_out~ : Double, offset? : Double, duration? : Double) -> FixedArray[Double]
+pub fn praat_resample(FixedArray[Double], fs_in~ : Double, fs_out~ : Double, offset? : Double, duration? : Double, precision? : Int32, output_length? : Int32) -> FixedArray[Double]
 
 pub fn sinc_resample(FixedArray[Double], ratio~ : Double, beta? : Double, zero_crossings? : Int32, rolloff? : Double, reflect? : Bool) -> FixedArray[Double]
 
@@ -32,6 +32,7 @@ pub fn sinc_resample_slice(FixedArray[Double], fs_in~ : Double, fs_out~ : Double
 type BurgPlan
 pub fn BurgPlan::new(Int32, order~ : Int32) -> Self
 pub fn BurgPlan::solve(Self, FixedArray[Double], FixedArray[Double]) -> Unit
+pub fn BurgPlan::solve_with_gain(Self, FixedArray[Double], FixedArray[Double], Double) -> Double
 
 pub struct CrossCorrPlan {
   n : Int32

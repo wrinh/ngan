@@ -8,6 +8,7 @@
 priv struct WasmState {
   mut samples : FixedArray[Double]
   mut cache : @ngan.AnalysisContext?
+  mut silence_cache : @ngan.SilenceCache
   mut out_samples : FixedArray[Double]
   mut out_matrix : FixedArray[Double]
   mut out_i32 : FixedArray[Int32]
@@ -24,6 +25,7 @@ priv struct WasmState {
 let state : WasmState = {
   samples: FixedArray::make(0, 0.0),
   cache: None,
+  silence_cache: @ngan.SilenceCache::new(),
   out_samples: FixedArray::make(0, 0.0),
   out_matrix: FixedArray::make(0, 0.0),
   out_i32: FixedArray::make(0, 0),
@@ -54,6 +56,7 @@ fn get_context(fs : Double) -> @ngan.AnalysisContext {
 /// Clear any cached intermediate results held for the active sample buffer.
 #export_name("clear_analysis_cache")
 pub fn clear_analysis_cache() -> Unit {
+  state.silence_cache = @ngan.SilenceCache::new()
   state.cache = None
 }
 
@@ -317,11 +320,24 @@ pub fn copy_samples_f64_from_staging(
   dst_offset : Int32,
   count : Int32,
 ) -> Int32 {
+  let n = read_staged_f64(state.samples, dst_offset, count)
+  if n > 0 {
+    state.cache = None
+  }
+  n
+}
+
+///|
+fn read_staged_f64(
+  dest : FixedArray[Double],
+  dst_offset : Int32,
+  count : Int32,
+) -> Int32 {
   if state.staging_ptr < 0 || count <= 0 || dst_offset < 0 {
     return 0
   }
   let max_stage = state.staging_bytes / 8
-  let avail = state.samples.length() - dst_offset
+  let avail = dest.length() - dst_offset
   if avail <= 0 {
     return 0
   }
@@ -334,9 +350,8 @@ pub fn copy_samples_f64_from_staging(
   }
   let base = state.staging_ptr
   for i in 0..<n {
-    state.samples[dst_offset + i] = mem_load_f64(base + i * 8)
+    dest[dst_offset + i] = mem_load_f64(base + i * 8)
   }
-  state.cache = None
   n
 }
 
@@ -1592,6 +1607,28 @@ pub fn analyze_textgrid_json(
   max_formant_freq : Double,
   use_formant_tracking : Int32,
 ) -> String {
+  analyze_textgrid_v2_json(
+    fs, textgrid_src, tier_name, min_pitch, pitch_floor, pitch_ceiling, max_num_formants,
+    max_formant_freq, use_formant_tracking, "0.2 0.5 0.8", 1, 1,
+  )
+}
+
+///|
+#export_name("analyze_textgrid_v2_json")
+pub fn analyze_textgrid_v2_json(
+  fs : Double,
+  textgrid_src : String,
+  tier_name : String,
+  min_pitch : Double,
+  pitch_floor : Double,
+  pitch_ceiling : Double,
+  max_num_formants : Int32,
+  max_formant_freq : Double,
+  use_formant_tracking : Int32,
+  trajectory : String,
+  skip_empty : Int32,
+  energy : Int32,
+) -> String {
   let tier_opt : String? = if tier_name.length() > 0 {
     Some(tier_name)
   } else {
@@ -1599,8 +1636,15 @@ pub fn analyze_textgrid_json(
   }
   try {
     let tg = @ngan.parse_textgrid(textgrid_src)
+    let positions : Array[Double] = []
+    for p in parse_samples(trajectory) {
+      positions.push(p)
+    }
     let segs = get_context(fs).analyze_segments(
       tg,
+      trajectory_points=positions[:],
+      skip_empty=skip_empty != 0,
+      energy_intensity=energy != 0,
       tier_name?=tier_opt,
       min_pitch~,
       pitch_floor~,

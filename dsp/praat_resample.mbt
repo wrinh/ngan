@@ -64,12 +64,16 @@ fn praat_taps(frac : Double, depth : Int32, taps : FixedArray[Double]) -> Unit {
 ///|
 /// Resample on Praat's symmetric sample grid for Burg and PowerCepstrogram.
 /// For a slice, offset and duration refer to the original recording in seconds.
+/// Change gender uses depth 10 and a whole-recording output length to
+/// avoid rounding twice when converting back to the original rate.
 pub fn praat_resample(
   x : FixedArray[Double],
   fs_in~ : Double,
   fs_out~ : Double,
   offset~ : Double = 0.0,
   duration~ : Double = 0.0,
+  precision~ : Int32 = 50,
+  output_length? : Int32,
 ) -> FixedArray[Double] {
   let n = x.length()
   if n == 0 || fs_in <= 0.0 || fs_out <= 0.0 {
@@ -80,12 +84,12 @@ pub fn praat_resample(
     return copy_samples(x)
   }
   let full = if duration > 0.0 { duration } else { n.to_double() / fs_in }
-  let total = @math.round_int(full * fs_out)
+  let total = output_length.unwrap_or(@math.round_int(full * fs_out))
   let first = @math.round_int(offset * fs_out)
   let end = @math.round_int((offset + n.to_double() / fs_in) * fs_out).min(
     total,
   )
-  let y = FixedArray::make((end - first).max(0), 0.0)
+  let y = FixedArray::make(output_length.unwrap_or(end - first).max(0), 0.0)
   if y.length() == 0 {
     return y
   }
@@ -101,23 +105,34 @@ pub fn praat_resample(
   let size = if period > 0 && period <= 1024 { period } else { 1 }
   // Integer rates repeat the same fractional phase. Pack the two possible
   // input alignments once and use one contiguous vector dot per output.
-  let packed = period == size && n >= 200
+  let taps = precision.max(3).min(50)
+  let packed = period == size && n >= 2 * taps
   let (even, odd) = if packed { pack_even_odd_v128(data, n) } else { ([], []) }
   let table = FixedArray::make(
     if packed {
-      size * 50
+      size * taps
     } else {
       0
     },
     @simd.f64x2_splat(0.0),
   )
+  // Non-integer FormantPath ceilings rarely repeat a fractional phase.
+  // Factor cos(w*(j+f)) so each sample needs just one sin/cos pair
+  // for the taper instead of 2*depth cosine evaluations.
+  let omega = @math.PI / (taps.to_double() + 0.5)
+  let cosines = FixedArray::makei(if packed { 0 } else { taps + 1 }, j => {
+    @math.cos(omega * j.to_double())
+  })
+  let sines = FixedArray::makei(cosines.length(), j => {
+    @math.sin(omega * j.to_double())
+  })
   let ready = FixedArray::make(size, false)
   let edge = FixedArray::make(100, 0.0)
   for i in 0..<y.length() {
     let pos = origin + (first + i).to_double() / ratio
     let k = @math.floor_int(pos)
     let f = pos - k.to_double()
-    let depth = (k + 1).min(n - k - 1).min(50)
+    let depth = (k + 1).min(n - k - 1).min(taps)
     if k < 0 || k >= n - 1 || f < 1.0e-10 || f > 1.0 - 1.0e-10 {
       y[i] = data[@math.round_int(pos).max(0).min(n - 1)]
     } else if depth == 1 {
@@ -134,12 +149,12 @@ pub fn praat_resample(
         (0.5 * (dr - dl) + (f - 0.5) * (dl + dr - 2.0 * (r - l)))
     } else {
       let start = k + 1 - depth
-      if packed && depth == 50 {
+      if packed && depth == taps {
         let ph = i % size
-        let base = 50 * ph
+        let base = taps * ph
         if !ready[ph] {
           praat_taps(f, depth, edge)
-          for j in 0..<50 {
+          for j in 0..<taps {
             table[base + j] = f64x2_pair(edge[2 * j], edge[2 * j + 1])
           }
           ready[ph] = true
@@ -147,7 +162,7 @@ pub fn praat_resample(
         let xv = if start % 2 == 0 { even } else { odd }
         let p = start / 2
         let mut acc = @simd.f64x2_splat(0.0)
-        for j in 0..<50 {
+        for j in 0..<taps {
           acc = @simd.f64x2_add(
             acc,
             @simd.f64x2_mul(xv[p + j], table[base + j]),
@@ -155,6 +170,20 @@ pub fn praat_resample(
         }
         y[i] = @simd.f64x2_extract_lane(acc, 0) +
           @simd.f64x2_extract_lane(acc, 1)
+      } else if depth == taps {
+        let c = @math.cos(omega * f)
+        let s = @math.sin(omega * f)
+        let mut scale = 0.5 * @math.sin(@math.PI * f) / @math.PI
+        let mut sum = 0.0
+        for j in 0..<taps {
+          let l = j.to_double() + f
+          let r = j.to_double() + 1.0 - f
+          let wl = 1.0 + (cosines[j] * c - sines[j] * s)
+          let wr = 1.0 + (cosines[j + 1] * c + sines[j + 1] * s)
+          sum += scale * wl / l * data[k - j] + scale * wr / r * data[k + 1 + j]
+          scale = -scale
+        }
+        y[i] = sum
       } else {
         praat_taps(f, depth, edge)
         let mut sum = 0.0

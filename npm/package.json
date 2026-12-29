@@ -1,10 +1,10 @@
 {
   "name": "@wrinh/ngan",
-  "version": "0.5.0",
+  "version": "0.6.0",
   "publishConfig": {
     "access": "public"
   },
-  "description": "Praat-compatible acoustic analysis & TD-PSOLA engine (intensity, pitch/filtered-AC, formants, spectrogram/Mel/Bark, MFCC, PowerCepstrogram/CPPS, HNR, jitter/shimmer, voice breaks, TextGrid, Web Worker & chunked long-audio streaming) compiled from MoonBit to WebAssembly GC.",
+  "description": "Praat-compatible acoustic analysis & TD-PSOLA engine (intensity, pitch/filtered-AC, formants/FormantPath, LPC, spectrum/cepstrum, spectrogram/Mel/Bark, MFCC, PowerCepstrogram/CPPS, HNR, jitter/shimmer, VAD/silences, Change gender, tone contours, DTW, TextGrid batch, Web Worker & streaming) compiled from MoonBit to WebAssembly GC.",
   "license": "GPL-3.0-or-later",
   "repository": {
     "type": "git",

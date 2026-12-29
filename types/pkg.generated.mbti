@@ -42,6 +42,17 @@ pub(all) struct AnalysisSpan {
   duration : Double
 }
 
+pub(all) struct Cepstrum {
+  dq : Double
+  values : FixedArray[Double]
+}
+
+pub(all) struct DtwResult {
+  cost : Double
+  distance : Double
+  path : Array[(Int32, Int32)]
+}
+
 pub(all) struct DurationPoint {
   time : Double
   relative_duration : Double
@@ -61,6 +72,15 @@ pub fn FilterBankMatrix::value_at(Self, Int32, Int32) -> Double?
 pub(all) struct FormantFrame {
   time : Double
   formants : Array[FormantValue]
+}
+
+pub(all) struct FormantPath {
+  ceilings : FixedArray[Double]
+  candidates : Array[FormantTier]
+  path : FixedArray[Int32]
+  stress : Array[FixedArray[Double?]]
+  intensity_weights : Array[FixedArray[Double]]
+  selected : FormantTier
 }
 
 pub(all) struct FormantTier {
@@ -109,6 +129,19 @@ pub(all) struct JitterMetrics {
   rap : Double?
   ppq5 : Double?
   ddp : Double?
+}
+
+pub(all) struct Lpc {
+  t1 : Double
+  dt : Double
+  sample_rate : Double
+  frames : Array[LpcFrame]
+}
+
+pub(all) struct LpcFrame {
+  time : Double
+  coefficients : FixedArray[Double]
+  gain : Double
 }
 
 pub(all) struct Ltas {
@@ -273,6 +306,12 @@ pub(all) struct Spectrogram {
 pub fn Spectrogram::max_power(Self) -> Double
 pub fn Spectrogram::power_at(Self, t~ : Double, f~ : Double) -> Double?
 
+pub(all) struct Spectrum {
+  df : Double
+  real : FixedArray[Double]
+  imaginary : FixedArray[Double]
+}
+
 #derive(Eq, @debug.Debug)
 pub(all) struct TextGrid {
   xmin : Double
@@ -306,6 +345,22 @@ pub fn TextInterval::midpoint(Self) -> Double
 pub(all) struct TextPoint {
   time : Double
   mark : String
+}
+
+pub(all) struct ToneContour {
+  low : Double?
+  high : Double?
+  reference : Double?
+  points : Array[TonePoint]
+}
+
+pub(all) struct TonePoint {
+  time : Double
+  frequency : Double?
+  semitones : Double?
+  z : Double?
+  normalized : Double?
+  level : Int32?
 }
 
 pub(all) struct VoiceBreaks {

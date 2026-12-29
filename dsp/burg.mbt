@@ -50,6 +50,19 @@ pub fn BurgPlan::solve(
   x : FixedArray[Double],
   a : FixedArray[Double],
 ) -> Unit {
+  ignore(self.solve_with_gain(x, a, 1.0))
+}
+
+///|
+/// Solve the same lattice and propagate the windowed signal energy through
+/// each reflection stage, as in Praat's soundFrameIntoLPCFrame_burg.
+pub fn BurgPlan::solve_with_gain(
+  self : BurgPlan,
+  x : FixedArray[Double],
+  a : FixedArray[Double],
+  energy : Double,
+) -> Double {
+  let mut gain = energy
   let { n, order, forward: f_v, backward: b_v, prev, } = self
   guard x.length() == n && a.length() == order + 1 else {
     abort("BurgPlan: mismatched input or coefficient buffer length")
@@ -57,7 +70,7 @@ pub fn BurgPlan::solve(
   a[0] = 1.0
   if order < 1 || n < order + 1 {
     a.fill(0.0, start=1)
-    return
+    return 0.0
   }
   // Aligned V128 forward/backward prediction error buffers:
   // at stage m, f_v[j] = [f_{m-1}[m + 2j], f_{m-1}[m + 2j + 1]],
@@ -131,6 +144,7 @@ pub fn BurgPlan::solve(
     for i in 1..<m {
       prev[i] = a[i]
     }
+    gain *= 1.0 - k * k
     // a_m[i] = a_{m-1}[i] - k * a_{m-1}[m-i] for i = 1..m-1; a_m[m] = -k.
     for i in 1..<m {
       a[i] = prev[i] - k * prev[m - i]
@@ -170,4 +184,5 @@ pub fn BurgPlan::solve(
       }
     }
   }
+  gain
 }

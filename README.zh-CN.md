@@ -120,6 +120,45 @@ const manipulated = ngan.manipulatePsola(samples, sampleRate, {
 });
 ```
 
+### 语音分段、批量特征、声调与对齐
+
+以下方法可在主线程同步使用，也可在 `NganWorkerPool` 上使用 `await` 调用。输入为单声道 PCM，时间单位为秒。
+
+```ts
+const { intervals, textGrid } = ngan.detectSilences(samples, sampleRate, {
+  thresholdDb: -25, minSilence: 0.1, minSounding: 0.1, silentLabel: '',
+});
+const rows = ngan.analyzeTextGridBatch([
+  { id: '录音一', samples, sampleRate, textGrid },
+], { tierName: 'silences', skipEmpty: true, trajectoryPoints: [0.1, 0.5, 0.9] });
+
+const activity = ngan.detectSpeechActivity(samples, sampleRate);
+const path = ngan.analyzeFormantPath(samples, sampleRate, {
+  middleCeiling: 5500, steps: 4, coefficients: [3, 3, 3, 3],
+  stressWindow: 0.035, stressPower: 1.25, stressWeight: 1, intensityStepDb: 5,
+});
+const lpc = ngan.analyzeLpc(samples, sampleRate, { order: 16 });
+const spectrum = ngan.analyzeSpectrum(samples, sampleRate);
+const cepstrum = ngan.analyzeCepstrum(samples, sampleRate);
+const shifted = ngan.changeGender(samples, sampleRate, {
+  formantShiftRatio: 1.15, pitchMedian: 190, pitchRangeFactor: 0.8, durationFactor: 1,
+});
+
+const tone = ngan.analyzeTone(samples, sampleRate, { lowHz: 90, highHz: 350, count: 11 });
+const alignment = ngan.dtw([1, 2, 4, 5], [1, 2, 2, 4, 5], { radius: 2 });
+```
+
+- **VAD 与 TextGrid**　`detectSilences` 先做 80–8000 Hz Hann 带通，再相对最大声强划分静音和有声段，先合并短有声段再合并短静音段。噪声也可能被判为有声。纯静音和不足一个声强分析窗的录音按静音处理。返回区间数组和 Praat 长格式文本。
+- **语音活动检测**　`detectSpeechActivity` 通过长期谱平坦度（LTSF）区分稳定背景声与变化的频谱。默认分析 70–6000 Hz，帧移 10 ms，短窗 100 ms，长窗 300 ms，平坦度阈值为 −10，声强阈值为 −35 dB。`intervals` 给出综合判定，`tiers` 和 `textGrid` 保留综合、声强和谱平坦度三层。设置 `thresholdDb: -50` 可单独使用谱平坦度。变化的噪声仍可能被判成语音。
+- **批量提取**　`analyzeTextGridBatch` 按输入顺序返回每份录音的 `id` 与 `segments` 或 `error`。默认处理全部区间层，跳过空标签，统计 F0、浊音比例、F1–F3、声强及指定比例的轨迹点。每个文件可用 `options` 覆盖参数。设 `energyIntensity: false` 可对 dB 做算术平均。
+- **FormantPath**　默认在 5500 Hz 两侧按指数步长 0.05 各取 4 个候选。最高上限不能超过采样率的一半。`path` 是从 0 开始的候选索引，`selected` 为选中的轨迹。默认使用带宽倒数加权的勒让德多项式拟合、声强调制、频率带宽比、相邻帧频率变化和上限切换代价。`coefficients` 指定各轨系数个数，含常数项，3 表示二次多项式。`stress[候选][帧]` 为拟合应力，未定义或禁用时返回 `null`。`intensityWeights` 同样按候选和帧索引。默认 `pathMode: 'praat'` 遵循 Praat 7.0 的重复帧代价和末帧最大值回溯。如需上一版选轨规则，使用 `{ pathMode: 'minimum', stressWeight: 0, intensityStepDb: 0 }`。设 `findPath: false` 可保留 Praat 初始的中间候选。
+- **LPC、频谱与倒谱**　Burg 系数省略首项 1，`gain` 为残差能量。单边复频谱第 k 项对应 k × `df` Hz，带符号实倒谱第 k 项对应 k × `dq` 秒。
+- **变声**　`changeGender` 在原采样率下返回新的 Float64Array。`pitchMedian: 0` 保留原基频中位数，`pitchRangeFactor: 0` 拉平有声段音高。TD-PSOLA 的时长倍率 `formantShiftRatio * durationFactor` 范围为 0.1 到 10。有声段按两侧脉冲间距分别确定窗宽，无声段固定使用 10 ms 步长。Praat 使用 8–12 ms 随机步长。引擎会延续末尾有声帧以覆盖分析边缘，并按目标时长一次取整输出样本数。
+- **声调**　默认使用整段有声帧的最低和最高基频，也可同时指定说话人音域上下限。`normalizeF0` 将对数基频线性归一化到 0–1，`fiveLevel` 将其乘 5 后向上取整，最低为 1。恒定音域映射为 3，无声帧保留 `null`。结果还含相对几何均值的半音值和对数基频总体 z 分数。指定 `start`、`end`、`count` 可提取等时距轮廓，省略点数可保留原始帧。主线程可调用 `analyzeActiveTone(sampleRate, options)` 复用已上传录音的基频。
+- **DTW**　支持一维轮廓及按行展开的多维特征。对 MFCC 指定每帧的 `dimensions`，对声调先处理缺失值。`radius` 限制两边帧索引之差，默认最多访问 1600 万个单元。返回从 0 开始的帧索引对 `path`、累计欧氏距离 `cost` 及按路径长度归一的 `distance`。
+
+MoonBit 对应入口为 `formant_path`、`detect_silences`、`detect_speech_activity`、`lpc_burg`、`spectrum`、`spectrum_to_cepstrum`、`change_gender`、`tone_contour`、`normalize_f0`、`five_level`、`analyze_textgrid_batch` 和 `dtw`。[Praat 7 参考脚本](npm/scripts/praat7-features.praat)可重建[扩展回归数据](npm/test/fixtures/praat7-features.json)。
+
 ### 2. Web Worker 后台线程与长音频分块流式分析
 
 内置 `createNganWorker()` 同时支持浏览器 `Worker` 与 Node.js `worker_threads`，无需手动配置路径或胶水代码。配合 `analyzeLongAudio` / `streamLongAudio`，可通过 Overlap-Save 重叠分块分析数十分钟以上的超长录音而不阻塞 UI，并提供 `onProgress`、`onChunk` 与 `AbortSignal` 取消控制：
@@ -226,6 +265,8 @@ ngan
 - **Shimmer** 根据脉冲两侧各 0.2 个相邻周期计算 Hann 加权均方根振幅。
 - **CPPS** 默认按 Praat 7 的设置在平滑前去除指数衰减趋势，时间窗为 20 ms，倒频率窗为 0.5 ms。平滑后再次拟合趋势。SDK 的 `fitMethod` 支持 `robust_slow`（默认，Theil–Sen）、`robust`（Siegel）和 `least_squares`（最小二乘）。本项目确定性地选择斜率中位数。Praat 7.0 在默认 1–50 ms 区间的重复运行结果有波动，因此 Theil–Sen 回归使用 1–2 ms 穷举区间，最小二乘覆盖完整区间。
 - **Mel 和 MFCC** 使用 `2595 * log10(1 + f / 700)` 布置滤波器，三角权重按 Hz 线性变化。DCT-II 不归一化，`c0` 为各通道电平之和。与 v0.5.0 及更早版本的数据比较前请重新提取特征。独立的 `hz_to_mel` 接口保持原有标度。
+- **语音活动检测（LTSF / 自适应模式）**：默认（`adaptive=false` / `mode: 'praat'`）遵循 Praat 7.0 固定阈值 LTSF 行为；针对非平稳或起伏较大的背景噪声，可开启 `adaptive=true`（SDK 中 `{ mode: 'adaptive' }`），结合能量归一化谱形平坦度、三帧相干白化周期性锚点、局部子带噪声底追踪与语音锚定能量门限，抑制调幅噪声、切换色噪声与瞬态敲击误判。
+- **Change gender 变声**：采用非对称脉冲限宽 Hann 窗叠加与深度 10 sinc 重采样，无声段使用与 Praat 7.0 一致的 MT19937-64 随机 8–12 ms 步长（默认确定性种子 `seed=5489`，可通过 `seed` 指定）。
 - **TD-PSOLA**：基于 `PointProcess` 与分段线性 `DurationTier` 积分进行时间规整，清浊音分段分别采用两周期对称 Hanning 窗基频同步叠加与 5 ms 恒定帧移 COLA 叠加合成。
 
 ## 真实浏览器性能与 Praat 对比
@@ -237,6 +278,19 @@ CI 使用 [Praat 6.1.38 的固定参考数据](npm/test/fixtures/) 检查 AC/CC 
 运行 `npm --prefix npm ci` 和 `npm --prefix npm run build` 后，首次使用时执行 `node npm/node_modules/playwright/cli.js install chromium firefox webkit`。随后用 `npm --prefix npm run test:browser` 执行真实浏览器测试。CI 在 Linux 上分别运行三种引擎。Windows 版 Playwright WebKit 缺少 Web Audio 接口时，会明确跳过解码和 AudioWorklet 两项。
 
 构建后运行 `npm --prefix npm run bench`，可以在同一段 5 秒合成音频上测量各项分析的耗时中位数。追加 `-- /旧构建的绝对路径/dist/index.js` 可交替运行两版，比较耗时变化。跨版本比较时请注意默认 CPPS 和 Burg 算法的变化。浏览器测试还会报告 512 ms 参考音频的联合分析耗时。
+
+### FormantPath、语音活动检测与变声性能
+
+本机 Windows 无头浏览器测试，单位为毫秒，每格依次为中位数和 P90。输入为 16 kHz 单声道，FormantPath 和变声使用 512 ms 的 `glide`，两种检测使用补静音至 1 s 的同一录音。每个项目预热 3 轮，计时 11 轮，包含样本上传和结果读取。短任务每轮测量多次后取单次平均值。
+
+| 操作 | Chromium 161 | Firefox 162 | WebKit 27.2 |
+| --- | ---: | ---: | ---: |
+| FormantPath，9 个候选，含拟合与调制 | 31.00 / 35.70 | 45.00 / 65.00 | 45.00 / 47.00 |
+| 声强静音检测 | 0.487 / 0.525 | 0.625 / 0.750 | 0.625 / 0.625 |
+| LTSF 语音活动检测 | 1.550 / 1.575 | 2.250 / 2.500 | 2.250 / 2.250 |
+| Change gender | 1.475 / 1.550 | 2.750 / 3.250 | 2.250 / 2.500 |
+
+通过 `npm --prefix npm run test:browser` 复测。设置 `NGAN_BROWSER_BASELINE` 为可信旧构建的 `dist` 绝对路径，可交替测量新旧版本。表中数据来自本轮与上一轮开发构建的交替测试，未设固定耗时门槛，机器负载会影响结果。
 
 ### v0.5.0 历史测试结果
 

@@ -1316,3 +1316,336 @@ test('linear-memory staging and zero-JSON flat exports match legacy *_json expor
   const cpps = engine.analyzeCpps(clip, fs, { includeCepstrogram: true, maxTimeColumns: 80 });
   assert.ok(cpps.cepstrogram.power instanceof Float64Array);
 });
+
+test('tone, speaker range, unvoiced values and reusing the active pitch', async () => {
+  const { normalizeF0, fiveLevel } = await import('../dist/index.js');
+  assert.equal(normalizeF0(200, 100, 400), 0.5);
+  assert.deepEqual([0, 50, 100, 200, 400, 600].map(f => fiveLevel(f, 100, 400)), [null, 1, 1, 3, 5, 5]);
+  assert.equal(fiveLevel(100, 100, 100), 3);
+  const engine = await createNgan();
+  const silence = engine.analyzeTone(new Float32Array(8000), 16000, { count: 1 });
+  assert.equal(silence.reference, null);
+  assert.equal(silence.points[0].level, null);
+  assert.equal(silence.points[0].frequency, null);
+  const x = makeSine(200, 16000, 1);
+  const result = engine.analyzeTone(x, 16000, { lowHz: 100, highHz: 400, count: 9 });
+  assert.ok(result.points.every(p => p.level === 3 && Math.abs(p.normalized - 0.5) < 0.001));
+  const part = engine.analyzeActiveTone(16000, { start: 0.2, end: 0.5, count: 5 });
+  assert.equal(part.points.length, 5);
+  assert.equal(part.points[0].time, 0.2);
+  assert.equal(part.points.at(-1).time, 0.5);
+  assert.equal(result.reference, part.reference);
+  assert.throws(() => engine.analyzeActiveTone(16000, { lowHz: 250, highHz: 200 }), RangeError);
+});
+
+test('banded DTW agrees with an independent dense cost matrix', async () => {
+  const engine = await createNgan();
+  for (let n = 1; n <= 8; n++) for (let m = 1; m <= 9; m++) {
+    const a = Array.from({ length: n }, (_, i) => (7 * i + n) % 5);
+    const b = Array.from({ length: m }, (_, i) => (3 * i + m) % 7);
+    for (const radius of [Math.abs(n - m), 10]) {
+      const cost = Array.from({ length: n + 1 }, () => Array(m + 1).fill(Infinity));
+      cost[0][0] = 0;
+      for (let i = 1; i <= n; i++) for (let j = 1; j <= m; j++) {
+        if (Math.abs(i - j) <= radius) cost[i][j] = Math.abs(a[i - 1] - b[j - 1]) +
+          Math.min(cost[i - 1][j], cost[i][j - 1], cost[i - 1][j - 1]);
+      }
+      const result = engine.dtw(a, b, { radius });
+      assert.equal(result.cost, cost[n][m]);
+      assert.equal(result.distance, result.cost / result.path.length);
+      assert.deepEqual(result.path[0], [0, 0]);
+      assert.deepEqual(result.path.at(-1), [n - 1, m - 1]);
+      assert.ok(result.path.every(([i, j]) => Math.abs(i - j) <= radius));
+      assert.equal(result.path.reduce((sum, [i, j]) => sum + Math.abs(a[i] - b[j]), 0), result.cost);
+    }
+  }
+  assert.equal(engine.dtw([0, 0], [3, 4], { dimensions: 2 }).cost, 5);
+  assert.throws(() => engine.dtw([1], [1, 2], { radius: 0 }), RangeError);
+  assert.throws(() => engine.dtw([1], [NaN]), RangeError);
+  assert.throws(() => engine.dtw([1, 2], [1, 2], { maxCells: 3 }), RangeError);
+  assert.throws(() => engine.dtw([1], [1], { dimensions: 2 }), RangeError);
+});
+
+test('batch TextGrid rows survive bad files and preserve order across workers', async t => {
+  const engine = await createNgan();
+  const pool = await createNganWorkerPool({ poolSize: 2 });
+  t.after(() => pool.terminate());
+  const samples = new Float64Array(16000);
+  samples.set(makeSine(180, 16000, 0.4), 4000);
+  const label = '元音 "a"';
+  const { textGrid } = engine.detectSilences(samples, 16000, { silentLabel: '', soundingLabel: label });
+  const item = { samples, sampleRate: 16000, textGrid };
+  const inputs = [
+    { ...item, id: 'A' },
+    { ...item, id: 'bad', textGrid: 'invalid' },
+    { ...item, id: 'B', options: { skipEmpty: false } },
+  ];
+  const options = { tierName: 'silences', trajectoryPoints: [0, 0.25, 0.75, 1], energyIntensity: false };
+  const result = engine.analyzeTextGridBatch(inputs, options);
+  assert.deepEqual(await pool.analyzeTextGridBatch(inputs, options), result);
+  assert.deepEqual(result.map(r => r.id), ['A', 'bad', 'B']);
+  assert.match(result[1].error, /TextGrid/);
+  assert.equal(result[0].segments.length, 1);
+  assert.equal(result[0].segments[0].label, label);
+  assert.deepEqual(result[0].segments[0].trajectory.map(p => p.proportion), options.trajectoryPoints);
+  assert.equal(result[2].segments.length, 3);
+  assert.throws(() => engine.detectSilences(samples, 16000, { thresholdDb: 0 }), RangeError);
+  assert.throws(() => engine.analyzeLpc(samples, 16000, { order: 800 }), RangeError);
+  assert.throws(() => engine.analyzeFormantPath(samples, 8000), RangeError);
+});
+
+test('change gender controls pitch and duration independently of formant shift', async () => {
+  const engine = await createNgan();
+  const x = makeSine(170, 16000, 0.5);
+  for (const ratio of [0.85, 1.2]) {
+    const y = engine.changeGender(x, 16000, {
+      formantShiftRatio: ratio, durationFactor: 1.25, pitchRangeFactor: 0, pitchMedian: 215,
+    });
+    assert.equal(y.length, 10000);
+    assert.ok(y.every(Number.isFinite));
+    assert.ok(Math.abs(engine.analyzeTone(y, 16000).reference - 215) < 2);
+  }
+  assert.throws(() => engine.changeGender(x, 16000, { pitchRangeFactor: -1 }), RangeError);
+  assert.throws(() => engine.changeGender(x, 16000, { pitchFloor: 500, pitchCeiling: 200 }), RangeError);
+});
+
+test('DTW staging spans multiple pages and leaves the cached recording intact', async () => {
+  const engine = await createNgan();
+  const expected = engine.analyzeTone(makeSine(195, 16000, 0.4), 16000, { count: 5 });
+  const a = new Float64Array(33001);
+  const b = new Float32Array(a.length);
+  b[33000] = 0.5;
+  assert.equal(engine.dtw(a, b, { radius: 0 }).cost, 0.5);
+  assert.deepEqual(engine.analyzeActiveTone(16000, { count: 5 }), expected);
+});
+
+test('large downward pitch edit and frequency scaling of an upper partial', async () => {
+  const engine = await createNgan();
+  const lowered = engine.changeGender(makeSine(300, 16000, 1), 16000, {
+    formantShiftRatio: 1.2, pitchMedian: 100, pitchRangeFactor: 0,
+  });
+  assert.ok(Math.abs(engine.analyzeTone(lowered, 16000).reference - 100) < 1);
+  // A 3000 Hz tone has no voiced pulses below 600 Hz, so Praat's randomized
+  // 8–12 ms unvoiced OLA broadens the line around 3600 Hz while keeping its
+  // spectral centroid at 3600 Hz.
+  const upper = engine.changeGender(makeSine(3000, 16000, 1), 16000, { formantShiftRatio: 1.2 });
+  const { centerOfGravityHz } = engine.analyzeSpectral(upper, 16000);
+  assert.ok(Math.abs(centerOfGravityHz - 3600) < 2, `CoG=${centerOfGravityHz}`);
+  const { real, imaginary, df } = engine.analyzeSpectrum(upper, 16000);
+  const magnitudes = real.map((v, i) => Math.hypot(v, imaginary[i]));
+  const peak = magnitudes.indexOf(Math.max(...magnitudes)) * df;
+  assert.ok(Math.abs(peak - 3600) < 60, `peak=${peak}`);
+});
+
+test('FormantPath zero transition penalties select the best local quality', async () => {
+  const engine = await createNgan();
+  const samples = makeSine(180, 16000, 0.25);
+  for (let i = 0; i < samples.length; i++) samples[i] += 0.05 * Math.sin(i * i);
+  const result = engine.analyzeFormantPath(samples, 16000, {
+    steps: 2, frequencyWeight: 0, ceilingWeight: 0,
+    stressWeight: 0, intensityStepDb: 0, pathMode: 'minimum',
+  });
+  for (const [j, selected] of result.path.entries()) {
+    const q = result.candidates.map(tier => {
+      const formants = tier.frames[j].formants.slice(0, 4);
+      return Math.min(20, formants.reduce((s, f) => s + f.frequency / f.bandwidth, 0) / formants.length);
+    });
+    assert.ok(Math.max(...q) - q[selected] < 1e-7);
+    assert.deepEqual(result.selected.frames[j], result.candidates[selected].frames[j]);
+  }
+});
+
+test('FormantPath handles silence, disabled terms and invalid fits', async () => {
+  const engine = await createNgan();
+  const x = new Float64Array(4000);
+  const path = engine.analyzeFormantPath(x, 16000, { steps: 1 });
+  assert.ok(path.stress.flat().every(v => v === null));
+  assert.ok(path.intensityWeights.flat().every(v => v === 1));
+  const tone = makeSine(200, 16000, 0.3);
+  const off = engine.analyzeFormantPath(tone, 16000, { stressWeight: 0, intensityStepDb: 0, steps: 0 });
+  assert.ok(off.stress[0].every(v => v === null));
+  assert.ok(off.intensityWeights[0].every(v => v === 1));
+  for (const options of [{ coefficients: [] }, { coefficients: [2.5] }, { coefficients: [8] },
+    { stressPower: 0 }, { intensityStepDb: -1 }, { stressWeight: 1.01 }]) {
+    assert.throws(() => engine.analyzeFormantPath(x, 16000, options), RangeError);
+  }
+});
+
+test('speech activity rejects steady background, handles silence and exports custom labels', async () => {
+  const engine = await createNgan();
+  const x = new Float64Array(16000);
+  let seed = 1234;
+  for (let i = 0; i < x.length; i++) {
+    seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0;
+    x[i] = 0.01 * (seed / 2147483648 - 1);
+  }
+  assert.equal(engine.detectSilences(x, 16000).intervals[0].text, 'sounding');
+  const result = engine.detectSpeechActivity(x, 16000, { silentLabel: '背景', soundingLabel: '话音' });
+  assert.deepEqual(result.intervals, [{ xmin: 0, xmax: 1, text: '背景' }]);
+  const rows = engine.analyzeTextGridSegments(x, 16000, result.textGrid, { tierName: 'union' });
+  assert.equal(rows[0].label, '背景');
+  for (const n of [1, 160, 8000]) {
+    const { intervals } = engine.detectSpeechActivity(new Float32Array(n), 16000);
+    assert.deepEqual(intervals, [{ xmin: 0, xmax: n / 16000, text: 'non-speech' }]);
+  }
+  assert.throws(() => engine.detectSpeechActivity(x, 16000, { minFrequency: 7000 }), RangeError);
+});
+
+test('Change gender returns an exact sample count after fractional rate conversion', async () => {
+  const engine = await createNgan();
+  const x = makeSine(235, 44100, 0.307);
+  for (const ratio of [0.77, 1, 1.237]) {
+    const options = { formantShiftRatio: ratio, durationFactor: 1.071 };
+    const y = engine.changeGender(x, 44100, options);
+    assert.equal(y.length, Math.round(x.length * options.durationFactor));
+    assert.ok(y.every(Number.isFinite));
+    assert.deepEqual(y, engine.changeGender(x, 44100, options));
+  }
+});
+
+test('Change gender supports deterministic MT19937-64 seeds and suppresses 100 Hz unvoiced buzz', async () => {
+  const engine = await createNgan();
+  const fs = 16000;
+  let state = 999;
+  const noise = Float64Array.from({ length: fs }, () => {
+    state = (Math.imul(state, 1664525) + 1013904223) >>> 0;
+    return (state / 2147483648 - 1) * 0.2;
+  });
+  const defOut = engine.changeGender(noise, fs, { formantShiftRatio: 1, durationFactor: 1.5 });
+  const seededDefault = engine.changeGender(noise, fs, { formantShiftRatio: 1, durationFactor: 1.5, seed: 5489 });
+  const altSeed = engine.changeGender(noise, fs, { formantShiftRatio: 1, durationFactor: 1.5, seed: 123456 });
+  assert.deepEqual(defOut, seededDefault);
+  let maxDiff = 0;
+  for (let i = 0; i < defOut.length; i++) maxDiff = Math.max(maxDiff, Math.abs(defOut[i] - altSeed[i]));
+  assert.ok(maxDiff > 0.01, `expected different unvoiced hops for distinct seeds, maxDiff=${maxDiff}`);
+  let c100 = 0, s100 = 0, dc = 0;
+  for (let i = 1600; i < defOut.length - 1600; i++) {
+    const p = defOut[i] * defOut[i];
+    const ang = (2 * Math.PI * 100 * i) / fs;
+    c100 += p * Math.cos(ang);
+    s100 += p * Math.sin(ang);
+    dc += p;
+  }
+  assert.ok((2 * Math.hypot(c100, s100)) / dc < 0.1);
+  for (const seed of [-1, 1.5, Number.NaN, Number.MAX_SAFE_INTEGER + 2]) {
+    assert.throws(() => engine.changeGender(noise, fs, { seed }), RangeError);
+  }
+});
+
+test('adaptive speech activity rejects varying noise, preserves quiet speech and detects fricative edges', async () => {
+  const engine = await createNgan();
+  const fs = 16000;
+  const rng = seed => {
+    let s = seed >>> 0;
+    return () => {
+      s = (Math.imul(s, 1664525) + 1013904223) >>> 0;
+      return s / 2147483648 - 1;
+    };
+  };
+  const white = (n, seed) => {
+    const r = rng(seed);
+    return Float64Array.from({ length: n }, () => r());
+  };
+  const pink = (n, seed) => {
+    const r = rng(seed);
+    const out = new Float64Array(n);
+    let b0 = 0, b1 = 0, b2 = 0;
+    for (let i = 0; i < n; i++) {
+      const w = r();
+      b0 = 0.997 * b0 + w * 0.029;
+      b1 = 0.985 * b1 + w * 0.032;
+      b2 = 0.950 * b2 + w * 0.048;
+      out[i] = (b0 + b1 + b2 + w * 0.018) * 3;
+    }
+    return out;
+  };
+  const norm = (x, rmsTarget) => {
+    const rms = Math.sqrt(x.reduce((s, v) => s + v * v, 0) / x.length);
+    return x.map(v => (v * rmsTarget) / rms);
+  };
+
+  // 1. Amplitude-modulated white noise (20 dB swings): praat flags speech, adaptive rejects.
+  const modWhite = white(2 * fs, 4).map(
+    (v, i) => v * 0.05 * (0.1 + 0.9 * (0.5 + 0.5 * Math.sin((2 * Math.PI * 2 * i) / fs))),
+  );
+  assert.ok(engine.detectSpeechActivity(modWhite, fs).intervals.some(iv => iv.text === 'speech'));
+  assert.deepEqual(engine.detectSpeechActivity(modWhite, fs, { mode: 'adaptive' }).intervals, [
+    { xmin: 0, xmax: 2, text: 'non-speech' },
+  ]);
+
+  // 2. Switching pink <-> white noise every 0.35 s: adaptive rejects all non-speech.
+  const pN = pink(33600, 5), wN = white(33600, 6);
+  const switching = Float64Array.from(
+    { length: 33600 },
+    (_, i) => 0.05 * (Math.floor(i / 5600) % 2 === 0 ? pN[i] : wN[i]),
+  );
+  assert.deepEqual(engine.detectSpeechActivity(switching, fs, { mode: 'adaptive' }).intervals, [
+    { xmin: 0, xmax: 33600 / fs, text: 'non-speech' },
+  ]);
+
+  // 3. Broadband impulsive knocks on ambient noise: adaptive rejects all non-speech.
+  const knocks = white(2 * fs, 8).map(v => v * 0.01);
+  for (const pos of [4800, 14400, 24000]) {
+    const burst = white(400, pos);
+    for (let k = 0; k < 400; k++) knocks[pos + k] += burst[k] * 0.6 * Math.exp(-k / 100);
+  }
+  assert.deepEqual(engine.detectSpeechActivity(knocks, fs, { mode: 'adaptive' }).intervals, [
+    { xmin: 0, xmax: 2, text: 'non-speech' },
+  ]);
+
+  // 4. Two vowels [0.5-1.1] and [1.8-2.4] in amplitude-modulated white noise.
+  const m3 = white(3 * fs, 9).map(
+    (v, i) => v * 0.06 * (0.15 + 0.85 * (0.5 + 0.5 * Math.sin((2 * Math.PI * 1.7 * i) / fs))),
+  );
+  const v1 = norm(makeVowel(175, 190, fs, 0.6), 0.16);
+  const v2 = norm(makeVowel(210, 230, fs, 0.6), 0.16);
+  for (let i = 0; i < v1.length; i++) {
+    m3[8000 + i] += v1[i];
+    m3[28800 + i] += v2[i];
+  }
+  const twoSpeech = engine.detectSpeechActivity(m3, fs, { mode: 'adaptive' }).intervals
+    .filter(iv => iv.text === 'speech');
+  assert.equal(twoSpeech.length, 2);
+  assert.ok(Math.abs(twoSpeech[0].xmin - 0.5) < 0.06 && Math.abs(twoSpeech[0].xmax - 1.1) < 0.06);
+  assert.ok(Math.abs(twoSpeech[1].xmin - 1.8) < 0.06 && Math.abs(twoSpeech[1].xmax - 2.4) < 0.06);
+
+  // 5. Quiet speech [0.4-1.0] + loud broadband door slam at [1.60]: keeps speech, rejects slam.
+  const quietBang = white(2 * fs, 12).map(v => v * 0.002);
+  const qv = norm(makeVowel(185, 200, fs, 0.6), 0.04);
+  for (let i = 0; i < qv.length; i++) quietBang[6400 + i] += qv[i];
+  const slam = white(640, 99);
+  for (let k = 0; k < 640; k++) quietBang[25600 + k] += slam[k] * 0.9 * Math.exp(-k / 150);
+  const qbSpeech = engine.detectSpeechActivity(quietBang, fs, { mode: 'adaptive' }).intervals
+    .filter(iv => iv.text === 'speech');
+  assert.equal(qbSpeech.length, 1);
+  assert.ok(Math.abs(qbSpeech[0].xmin - 0.4) < 0.06 && Math.abs(qbSpeech[0].xmax - 1.0) < 0.06);
+
+  // 6. Sustained 1.5 s vowel [0.3-1.8]: no mid-vowel dropout.
+  const sustained = new Float64Array(33600);
+  sustained.set(norm(makeVowel(165, 165, fs, 1.5), 0.2), 4800);
+  const sustSpeech = engine.detectSpeechActivity(sustained, fs, { mode: 'adaptive' }).intervals
+    .filter(iv => iv.text === 'speech');
+  assert.equal(sustSpeech.length, 1);
+  assert.ok(Math.abs(sustSpeech[0].xmin - 0.3) < 0.06 && Math.abs(sustSpeech[0].xmax - 1.8) < 0.06);
+
+  // 7. Leading/trailing unvoiced /s/ fricatives around a vowel in modulated pink noise.
+  const mp = pink(2 * fs, 13).map(
+    (v, i) => v * 0.025 * (0.2 + 0.8 * (0.5 + 0.5 * Math.sin((2 * Math.PI * 1.3 * i) / fs))),
+  );
+  const sW = white(2400, 14);
+  const fric = new Float64Array(2400);
+  for (let i = 2; i < 2400; i++) fric[i] = 0.09 * (sW[i] - 1.5 * sW[i - 1] + 0.6 * sW[i - 2]);
+  const midV = norm(makeVowel(185, 195, fs, 0.5), 0.16);
+  for (let i = 0; i < 2400; i++) {
+    mp[8000 + i] += fric[i];
+    mp[18400 + i] += fric[i];
+  }
+  for (let i = 0; i < midV.length; i++) mp[10400 + i] += midV[i];
+  const fricSpeech = engine.detectSpeechActivity(mp, fs, { mode: 'adaptive' }).intervals
+    .filter(iv => iv.text === 'speech');
+  assert.equal(fricSpeech.length, 1);
+  assert.ok(Math.abs(fricSpeech[0].xmin - 0.5) < 0.06 && Math.abs(fricSpeech[0].xmax - 1.3) < 0.06);
+
+  // Validation.
+  assert.throws(() => engine.detectSpeechActivity(modWhite, fs, { mode: 'unknown' }), RangeError);
+});
