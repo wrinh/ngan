@@ -108,7 +108,21 @@ Interleaved medians of 5 runs after 1 warmup (3 runs for CPPS):
 
 ### In-Process Pure Compute (excluding startup & I/O)
 
-Warm means (`ngan` `@bench.monotonic_clock` vs Praat 7.0 `stopwatch`):
+To time the current native engine on your own WAV, run this from the repository root in PowerShell:
+
+```powershell
+$env:NGAN_BENCH_WAV = (Resolve-Path .\speech.wav).Path
+moon test --target native --release cmd/ngan/benchmark_wbtest.mbt
+Remove-Item Env:NGAN_BENCH_WAV
+```
+
+The benchmark decodes the WAV once, warms up each analysis once and reports
+the mean in milliseconds over seven runs (five for Voice report and Bark,
+three for CPPS). The separate PowerCepstrogram measurement is included in
+the full CPPS time. Without `NGAN_BENCH_WAV` the benchmark returns immediately.
+
+Original v0.6.0 warm means before the native logarithm and FFT optimizations
+(`ngan` `@bench.monotonic_clock` vs Praat 7.0 `stopwatch`):
 
 | Analysis (5 s / 16 kHz) | `ngan` native (ms) | Praat 7.0 C++ (ms) | Speedup (`Praat / ngan`) |
 | --- | ---: | ---: | ---: |
@@ -126,3 +140,85 @@ Warm means (`ngan` `@bench.monotonic_clock` vs Praat 7.0 `stopwatch`):
 | `Pitch (cc)` | 23.79 | **9.66** | 0.41× |
 | `Spectrogram` | 4.28 | **1.62** | 0.38× |
 | `Pitch (ac)` | 8.44 | **2.27** | 0.27× |
+
+### Native logarithm and FFT results
+
+The same benchmark harness ran against `70a7594` and the single-threaded engine
+after the logarithm and FFT changes, before the pitch changes below,
+on Windows x64 with MSVC and the original `bench_5s.wav`. Each column shows
+the median of five warm means, alternating which build ran first. Praat
+was not rerun. All 14 CLI outputs matched byte for byte on this recording.
+
+| Analysis | Before (ms) | After (ms) | Speedup |
+| --- | ---: | ---: | ---: |
+| PowerCepstrogram alone | 126.26 | 31.38 | 4.02× |
+| CPPS including PowerCepstrogram | 646.70 | 373.27 | 1.73× |
+| MelSpectrogram | 4.03 | 2.16 | 1.86× |
+| MFCC | 4.19 | 2.35 | 1.78× |
+| BarkSpectrogram | 4.13 | 2.65 | 1.56× |
+| Pitch (filtered ac) | 12.62 | 9.43 | 1.34× |
+| Formant (burg) | 17.06 | 14.64 | 1.17× |
+| Spectrogram | 4.10 | 3.53 | 1.16× |
+| Harmonicity (ac) | 20.14 | 17.61 | 1.14× |
+| Harmonicity (cc) | 5.58 | 5.05 | 1.11× |
+| Voice report | 30.99 | 28.10 | 1.10× |
+| Pitch (ac) | 7.99 | 7.50 | 1.06× |
+| Pitch (cc) | 22.41 | 21.47 | 1.04× |
+| PSOLA (+3 st) | 10.41 | 10.08 | 1.03× |
+| Intensity | 0.84 | 0.86 | 0.98× |
+
+### Native pitch parallelism
+
+Pitch AC, filtered AC, CC and both harmonicity methods share the frame
+dispatcher. Set `NGAN_THREADS=1` to run serially, including when running many
+files concurrently. The default cap is 8 workers including the calling
+thread. The maximum is 16, limited by the logical CPU count and at least
+48 frames per worker. Fewer than 128 frames always run serially.
+
+Each worker gets a private sample interval with overlapping margins and
+its own FFT scratch. This costs about one extra copy of the input plus
+worker buffers. Workers use the original time grid and recording-wide
+peak. A single Viterbi pass follows the ordered merge. The DSP stays in
+MoonBit. A native-only [C shim](../../analysis/pitch_threads.c) dispatches
+jobs via the Windows thread pool or POSIX threads. Wasm uses the existing
+SDK Worker APIs.
+
+To reproduce the three pitch timings in PowerShell, set the input path
+and repeat the test with different thread caps.
+
+```powershell
+$env:NGAN_BENCH_WAV = (Resolve-Path .\speech.wav).Path
+$env:NGAN_BENCH_PITCH_ONLY = "1"
+$env:NGAN_THREADS = "8"
+moon test --target native --release cmd/ngan/benchmark_wbtest.mbt
+Remove-Item Env:NGAN_THREADS, Env:NGAN_BENCH_PITCH_ONLY, Env:NGAN_BENCH_WAV
+```
+
+The table shows milliseconds for the same 5 s, 16 kHz recording on
+Windows x64 (MSVC release, 32 logical processors). Each entry is the
+median of five warm means of 21 calls, rotating the configuration order
+each round. Timings include frame dispatch and merging, and exclude CLI
+startup, WAV decoding and output. The baseline was remeasured after the
+logarithm and FFT changes. The 1-worker column includes interleaved sinc
+recurrences, inline candidate storage and Viterbi buffer reuse.
+
+| Analysis | Baseline | Cap 1 | Cap 4 | Cap 8 (default) | Cap 16 | Baseline / default |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Pitch (ac) | 8.64 | 6.99 | 2.77 | **2.00** | 1.95 | 4.32× |
+| Pitch (cc) | 24.20 | 19.50 | 6.85 | **4.28** | 3.24 | 5.66× |
+| Harmonicity (ac) | 18.50 | 16.94 | 6.21 | **4.19** | 4.22 | 4.42× |
+
+Repeating the five rounds after the final dispatch cleanup gave higher
+times for both builds on the same machine. Praat was not rerun. In
+particular, the two Pitch AC medians fall on either side of the earlier
+2.27 ms Praat measurement.
+
+| Analysis (repeat) | Baseline | Cap 1 | Cap 4 | Cap 8 (default) | Cap 16 | Baseline / default |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Pitch (ac) | 10.16 | 7.51 | 3.69 | **2.58** | 2.30 | 3.93× |
+| Pitch (cc) | 25.70 | 21.51 | 9.44 | **5.77** | 3.84 | 4.45× |
+| Harmonicity (ac) | 23.35 | 20.56 | 9.50 | **6.18** | 5.40 | 3.78× |
+
+On the first 250 ms of the recording all three ran serially with default
+settings, taking 0.29, 0.80 and 0.60 ms respectively. All 14 CLI outputs
+on the full recording matched the original build byte for byte.

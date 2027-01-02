@@ -308,6 +308,8 @@ CI 使用 [Praat 6.1.38 的固定参考数据](npm/test/fixtures/) 检查 AC/CC 
 
 ### 原生 CLI 与 Praat 7.0 性能对比（Windows x64，5.0 s / 16 kHz WAV）
 
+下表记录了引入原生多线程之前的结果。新版 Pitch AC、Pitch CC 和 Harmonicity AC 的耗时及复测方法见 [原生音高分析与线程设置](cmd/ngan/README.md#native-pitch-parallelism)。
+
 在同机 Windows x64 上对比 `ngan.exe`（`native --release`，MSVC `/O2`，约 1.1 MB）与原生 **Praat 7.0**（5.0 秒 16 kHz 单声道 WAV，80,000 采样点，含两段 0.3 秒停顿）：
 
 - **端到端 CLI 耗时**（进程启动 + WAV 解码 + 分析 + 输出，交替 5 轮中位数）：`ngan.exe` 在 **15 项中赢了 14 项（快 1.88×～7.18×）**，其中仅启动+读盘为 `20.89 ms` vs Praat `81.95 ms`。

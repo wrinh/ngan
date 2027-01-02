@@ -29,6 +29,7 @@ pub fn exp(x : Double) -> Double {
 }
 
 ///|
+#cfg(not(target="native"))
 pub fn ln(x : Double) -> Double {
   @m.ln(x)
 }

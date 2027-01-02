@@ -29,6 +29,7 @@ fn pitch_cc_core(
   very_accurate~ : Bool = false,
   global_stats? : (Double, Double),
   span? : @types.AnalysisSpan,
+  workers? : Int32,
 ) -> @types.PitchTier {
   let empty : Array[@types.PitchFrame] = []
   let nx = samples.length()
@@ -62,7 +63,6 @@ fn pitch_cc_core(
   if maximum_lag < minimum_lag + 2 {
     return { t1: 0.0, dt: 0.0, frames: empty, }
   }
-  let m_len = n_tpl + maximum_lag
   let dur = nx.to_double() / sample_rate
   let window_dur = 1.0 / pitch_floor + template_dur
   guard short_term_analysis(dur, window_dur, dt, span?) is Some(sa) else {
@@ -76,8 +76,6 @@ fn pitch_cc_core(
       maxn = auto_raise
     }
   }
-  let nsamp_period = @math.floor_int(sample_rate / pitch_floor)
-  let halfnsamp_period = nsamp_period / 2 + 1
   // Global absolute peak around the global mean (silence detection).
   let (_gmean, global_peak) = match global_stats {
     Some(gs) => gs
@@ -94,6 +92,74 @@ fn pitch_cc_core(
     }
     return { t1, dt, frames, }
   }
+  let keep_limit = if octave_jump_cost == 0.0 && voiced_unvoiced_cost == 0.0 {
+    1
+  } else {
+    maxn - 1
+  }
+  let block : PitchBlock = {
+    samples,
+    base: 0,
+    grid: sa,
+    sample_rate,
+    pitch_floor,
+    global_peak,
+    minimum_lag,
+    lag_limit: maximum_lag,
+    max_depth: if very_accurate {
+      700
+    } else {
+      70
+    },
+    keep_limit,
+    silence_threshold,
+    voicing_threshold,
+    octave_cost,
+    candidates: Array(capacity=nframes),
+    unvoiced: FixedArray::make(nframes, 0.0),
+  }
+  PitchJob::Cc(block, n_tpl, window_dur).analyze(workers?)
+  solve_viterbi_pitch(
+    block.candidates,
+    block.unvoiced,
+    t1,
+    dt,
+    pitch_ceiling~,
+    octave_cost~,
+    octave_jump_cost~,
+    voiced_unvoiced_cost~,
+  )
+}
+
+///|
+fn PitchBlock::run_cc(
+  self : PitchBlock,
+  n_tpl : Int32,
+  window_dur : Double,
+) -> Unit {
+  let {
+    samples,
+    grid: sa,
+    sample_rate,
+    pitch_floor,
+    global_peak,
+    minimum_lag,
+    lag_limit: maximum_lag,
+    max_depth,
+    keep_limit,
+    silence_threshold,
+    voicing_threshold,
+    octave_cost,
+    candidates: all_cands,
+    unvoiced: all_unvoiced,
+    ..
+  } = self
+  let nx = samples.length()
+  let nsamp_period = @math.floor_int(sample_rate / pitch_floor)
+  let halfnsamp_period = nsamp_period / 2 + 1
+  let dx = 1.0 / sample_rate
+  let dt = sa.dt
+  let m_len = n_tpl + maximum_lag
   let nfft = @dsp.next_pow2(m_len)
   let cc_plan = @dsp.CrossCorrPlan::new(nfft)
   let u : FixedArray[Double] = FixedArray::make(n_tpl, 0.0)
@@ -101,15 +167,8 @@ fn pitch_cc_core(
   let sq : FixedArray[Double] = FixedArray::make(m_len + 1, 0.0)
   let cc : FixedArray[Double] = FixedArray::make(maximum_lag + 1, 0.0)
   let rx : FixedArray[Double] = FixedArray::make(n_tpl + 1, 0.0)
-  let all_cands : Array[Array[PitchCand]] = []
-  let all_unvoiced : FixedArray[Double] = FixedArray::make(nframes, 0.0)
-  let keep_limit = if octave_jump_cost == 0.0 && voiced_unvoiced_cost == 0.0 {
-    1
-  } else {
-    maxn - 1
-  }
-  for fi in 0..<nframes {
-    let lo = sa.low_index(fi, sample_rate)
+  for fi in 0..<sa.count {
+    let lo = sa.low_index(fi, sample_rate) - self.base
     // Local mean over one longest period on both sides.
     let mut m_start = lo + 1 - nsamp_period
     let mut m_end = lo + nsamp_period
@@ -167,7 +226,8 @@ fn pitch_cc_core(
     let start = (@math.floor((start_time - 0.5 * dx) / dx) -
       @math.floor(sa.offset * sample_rate + 0.5))
       .to_int()
-      .max(0)
+      .max(0) -
+      self.base
     sq[0] = 0.0
     if start >= 0 && start + m_len <= nx {
       for k in 0..<m_len {
@@ -212,7 +272,7 @@ fn pitch_cc_core(
         maximum_lag,
         // rx[0..=n_tpl] includes the zero lag and the rightmost sinc tap.
         halfwin=rx.length(),
-        max_depth=if very_accurate { 700 } else { 70 },
+        max_depth~,
         sample_rate~,
         voicing_threshold~,
         pitch_floor~,
@@ -221,16 +281,6 @@ fn pitch_cc_core(
       ),
     )
   }
-  solve_viterbi_pitch(
-    all_cands,
-    all_unvoiced,
-    t1,
-    dt,
-    pitch_ceiling~,
-    octave_cost~,
-    octave_jump_cost~,
-    voiced_unvoiced_cost~,
-  )
 }
 
 ///|

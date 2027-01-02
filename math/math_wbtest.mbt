@@ -4,6 +4,25 @@
 // Whitebox tests for the math package (same package scope).
 
 ///|
+#cfg(target="native")
+test "native ln matches core ln across binary64 exponent and reduction boundaries" {
+  let tails : Array[UInt64] = [
+    0, 1, 0x6a09e667f3bcc, 0x6a09e667f3bcd, 0x6a09e667f3bce, 0xfffffffffffff,
+  ]
+  for e in 1..<2047 {
+    for tail in tails {
+      let x = ((e.to_uint64() << 52) | tail).reinterpret_as_double()
+      assert_eq(ln(x).reinterpret_as_uint64(), @m.ln(x).reinterpret_as_uint64())
+    }
+  }
+  for x in [0.0, 1UL.reinterpret_as_double(), 1.0e-300, 1.0e-30, 1.0 / 0.0] {
+    assert_eq(ln(x), @m.ln(x))
+  }
+  assert_true(ln(-1.0).is_nan())
+  assert_true(ln(0.0 / 0.0).is_nan())
+}
+
+///|
 fn approx(a : Double, b : Double, tol : Double) -> Bool {
   abs(a - b) <= tol
 }

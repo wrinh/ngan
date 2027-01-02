@@ -20,8 +20,8 @@ jobs:
         run: moon test
       - name: Build wasm-gc
         run: moon build --target wasm-gc --release
-      - name: Test native CLI
-        run: moon test --target native cmd/ngan
+      - name: Test native CLI and parallel pitch
+        run: moon test --target native cmd/ngan analysis/pitch_parallel_wbtest.mbt
       - name: Build native CLI
         run: moon build cmd/ngan --target native --release
       - name: Run demo

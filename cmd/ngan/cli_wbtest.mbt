@@ -279,7 +279,7 @@ test "wav decode invalid inputs raise descriptive errors" {
 test "cli help, version, and core acoustic subcommands" {
   let cmd = build_command()
   match @argparse.parse_outcome(cmd, argv=["--version"], env=Map([])) {
-    Version(v) => inspect(v, content="0.6.0")
+    Version(v) => inspect(v, content="0.6.1")
     _ => fail("expected version")
   }
   match @argparse.parse_outcome(cmd, argv=["--help"], env=Map([])) {

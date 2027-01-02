@@ -348,6 +348,8 @@ After `npm --prefix npm ci` and `npm --prefix npm run build`, run `node npm/node
 
 ### Native CLI vs Praat 7.0 (Windows x64, 5.0 s / 16 kHz WAV)
 
+The comparison below predates native pitch parallelism. See the [updated pitch timings and thread settings](cmd/ngan/README.md#native-pitch-parallelism) for the latest measurements.
+
 Comparing the compiled native CLI (`ngan.exe`, ~1.1 MB, MSVC `/O2`) against native **Praat 7.0** on an identical 5.0 s 16 kHz mono WAV (80,000 samples, two 0.3 s unvoiced breaks):
 
 - **End-to-end CLI wall-clock** (startup + WAV decode + analysis + output, interleaved medians of 5 runs): `ngan.exe` beats `Praat.exe --run` on **14 of 15 commands** (**1.88×–7.18× faster**), aided by ~21 ms startup+load vs ~82 ms for Praat.

@@ -7,11 +7,29 @@
 
 ///|
 /// One path-finder hypothesis for a pitch frame.
+#valtype
 priv struct PitchCand {
   voiced : Bool
   freq : Double // Hz; meaningful only when voiced
   log2_freq : Double // log2(freq); meaningful only when voiced
   strength : Double // refined window-normalized periodicity
+  score : Double // used only for top-k selection, before the path search
+}
+
+///|
+#valtype
+priv struct RawPeak {
+  is_short : Bool
+  upper_score : Double
+  peak_lg : Int32
+  delta : Double
+}
+
+///|
+#valtype
+priv struct RefinedPeak {
+  value : Double
+  lag : Double
 }
 
 ///|
@@ -62,6 +80,21 @@ fn interp_lag(
   let mut c_cur = @math.cos(l * step_l)
   let mut c_next = @math.cos((l + 1.0) * step_l)
   let mut d = l
+  // Interleave the two independent recurrences so a multiply/subtract
+  // dependency or a divide on one side needn't stall the other. Keep
+  // the two sums separate until the reflected left tail is complete.
+  let step_r = @math.PI / (rr + n_max_d)
+  let two_csr = 2.0 * @math.cos(step_r)
+  let r0 = @math.cos(rr * step_r)
+  let r1 = @math.cos((rr + 1.0) * step_r)
+  let r2 = two_csr * r1 - r0
+  let r3 = two_csr * r2 - r1
+  let two_csr2 = @simd.f64x2_splat(two_csr * two_csr - 2.0)
+  let mut rc0 = @simd.f64x2_replace_lane(@simd.f64x2_splat(r0), r1, 1)
+  let mut rc1 = @simd.f64x2_replace_lane(@simd.f64x2_splat(r2), r3, 1)
+  let mut rd = @simd.f64x2_replace_lane(@simd.f64x2_splat(rr), rr + 1.0, 1)
+  let mut racc = @simd.f64x2_splat(0.0)
+  let mut ri = nl + 1
   if nl >= 0 && nl < r_len {
     let n_pos = if n_max < nl + 1 { n_max } else { nl + 1 }
     let mut idx = nl
@@ -82,7 +115,34 @@ fn interp_lag(
       )
       let mut d_v = @simd.f64x2_replace_lane(@simd.f64x2_splat(d), d + 1.0, 1)
       let mut acc_v = @simd.f64x2_splat(0.0)
-      for _ in 0..<pairs {
+      let paired = pairs.min((r_len - ri) / 2)
+      for _ in 0..<paired {
+        let lv = @simd.f64x2_replace_lane(
+          @simd.f64x2_splat(r[idx]),
+          r[idx - 1],
+          1,
+        )
+        let rv = @simd.f64x2_replace_lane(
+          @simd.f64x2_splat(r[ri]),
+          r[ri + 1],
+          1,
+        )
+        let left = @simd.f64x2_mul(lv, @simd.f64x2_add(one_v, c_v0))
+        let right = @simd.f64x2_mul(rv, @simd.f64x2_add(one_v, rc0))
+        acc_v = @simd.f64x2_add(acc_v, @simd.f64x2_div(left, d_v))
+        racc = @simd.f64x2_add(racc, @simd.f64x2_div(right, rd))
+        let c_v2 = @simd.f64x2_sub(@simd.f64x2_mul(two_cs2, c_v1), c_v0)
+        let rc2 = @simd.f64x2_sub(@simd.f64x2_mul(two_csr2, rc1), rc0)
+        c_v0 = c_v1
+        c_v1 = c_v2
+        rc0 = rc1
+        rc1 = rc2
+        d_v = @simd.f64x2_add(d_v, two_v)
+        rd = @simd.f64x2_add(rd, two_v)
+        idx -= 2
+        ri += 2
+      }
+      for _ in paired..<pairs {
         let rv = @simd.f64x2_replace_lane(
           @simd.f64x2_splat(r[idx]),
           r[idx - 1],
@@ -120,7 +180,42 @@ fn interp_lag(
     if rem > 0 {
       let n_neg = if rem < r_len - 1 { rem } else { r_len - 1 }
       let mut aidx = 1
-      for _ in 0..<n_neg {
+      // Gaussian windows often extend far past lag zero. Pair the
+      // reflected terms with right taps, preserving both single-step
+      // cosine updates and the scalar accumulation order on the left.
+      let paired = (n_neg / 2).min((r_len - ri) / 2)
+      for _ in 0..<paired {
+        let lv = @simd.f64x2_replace_lane(
+          @simd.f64x2_splat(sign * r[aidx]),
+          -sign * r[aidx + 1],
+          1,
+        )
+        let cv = @simd.f64x2_replace_lane(@simd.f64x2_splat(c_cur), c_next, 1)
+        let dv = @simd.f64x2_replace_lane(@simd.f64x2_splat(d), d + 1.0, 1)
+        let rv = @simd.f64x2_replace_lane(
+          @simd.f64x2_splat(r[ri]),
+          r[ri + 1],
+          1,
+        )
+        let left = @simd.f64x2_div(
+          @simd.f64x2_mul(lv, @simd.f64x2_add(one_v, cv)),
+          dv,
+        )
+        let right = @simd.f64x2_mul(rv, @simd.f64x2_add(one_v, rc0))
+        racc = @simd.f64x2_add(racc, @simd.f64x2_div(right, rd))
+        let rc2 = @simd.f64x2_sub(@simd.f64x2_mul(two_csr2, rc1), rc0)
+        rc0 = rc1
+        rc1 = rc2
+        rd = @simd.f64x2_add(rd, two_v)
+        c_cur = two_cs * c_next - c_cur
+        c_next = two_cs * c_cur - c_next
+        d = d + 1.0 + 1.0
+        acc += @simd.f64x2_extract_lane(left, 0)
+        acc += @simd.f64x2_extract_lane(left, 1)
+        aidx += 2
+        ri += 2
+      }
+      for _ in (2 * paired)..<n_neg {
         acc += sign * r[aidx] * (1.0 + c_cur) / d
         aidx += 1
         sign = -sign
@@ -146,60 +241,30 @@ fn interp_lag(
     }
   }
   // Right side: samples nl+1, ..., nl+N at distance d = (1 - l) + n - 1.
-  let step_r = @math.PI / (rr + n_max_d)
-  let two_csr = 2.0 * @math.cos(step_r)
-  c_cur = @math.cos(rr * step_r)
-  c_next = @math.cos((rr + 1.0) * step_r)
-  d = rr
   if nl + 1 >= 0 && nl + 1 < r_len {
     let avail = r_len - 1 - nl
     let n_right = if n_max < avail { n_max } else { avail }
-    let mut idx = nl + 1
-    let pairs = n_right / 2
-    if pairs > 0 {
-      let two_csr2 = @simd.f64x2_splat(two_csr * two_csr - 2.0)
-      let c2_init = two_csr * c_next - c_cur
-      let c3_init = two_csr * c2_init - c_next
-      let mut c_v0 = @simd.f64x2_replace_lane(
-        @simd.f64x2_splat(c_cur),
-        c_next,
-        1,
-      )
-      let mut c_v1 = @simd.f64x2_replace_lane(
-        @simd.f64x2_splat(c2_init),
-        c3_init,
-        1,
-      )
-      let mut d_v = @simd.f64x2_replace_lane(@simd.f64x2_splat(d), d + 1.0, 1)
-      let mut acc_v = @simd.f64x2_splat(0.0)
-      for _ in 0..<pairs {
-        let rv = @simd.f64x2_replace_lane(
-          @simd.f64x2_splat(r[idx]),
-          r[idx + 1],
-          1,
-        )
-        acc_v = @simd.f64x2_add(
-          acc_v,
-          @simd.f64x2_div(
-            @simd.f64x2_mul(rv, @simd.f64x2_add(one_v, c_v0)),
-            d_v,
-          ),
-        )
-        let c_v2 = @simd.f64x2_sub(@simd.f64x2_mul(two_csr2, c_v1), c_v0)
-        c_v0 = c_v1
-        c_v1 = c_v2
-        d_v = @simd.f64x2_add(d_v, two_v)
-        idx += 2
-      }
-      acc += @simd.f64x2_extract_lane(acc_v, 0) -
-        @simd.f64x2_extract_lane(acc_v, 1)
-      c_cur = @simd.f64x2_extract_lane(c_v0, 0)
-      d = @simd.f64x2_extract_lane(d_v, 0)
+    let end = nl + 1 + n_right
+    while ri < end - 1 {
+      let rv = @simd.f64x2_replace_lane(@simd.f64x2_splat(r[ri]), r[ri + 1], 1)
+      let right = @simd.f64x2_mul(rv, @simd.f64x2_add(one_v, rc0))
+      racc = @simd.f64x2_add(racc, @simd.f64x2_div(right, rd))
+      let rc2 = @simd.f64x2_sub(@simd.f64x2_mul(two_csr2, rc1), rc0)
+      rc0 = rc1
+      rc1 = rc2
+      rd = @simd.f64x2_add(rd, two_v)
+      ri += 2
     }
-    if n_right % 2 == 1 {
-      acc += r[idx] * (1.0 + c_cur) / d
+    acc += @simd.f64x2_extract_lane(racc, 0) - @simd.f64x2_extract_lane(racc, 1)
+    if ri < end {
+      acc += r[ri] *
+        (1.0 + @simd.f64x2_extract_lane(rc0, 0)) /
+        @simd.f64x2_extract_lane(rd, 0)
     }
   } else {
+    c_cur = r0
+    c_next = r1
+    d = rr
     let mut sign = 1.0
     for n in 1..<=n_max {
       let idx = nl + n
@@ -228,7 +293,7 @@ fn refine_peak(
   delta_init : Double,
   halfwin~ : Int32,
   max_depth~ : Int32,
-) -> (Double, Double) {
+) -> RefinedPeak {
   let cgold = 0.3819660112501051
   let tol = 1.0e-8
   let zeps = 1.0e-12
@@ -393,7 +458,7 @@ fn refine_peak(
       }
     }
   }
-  (-fx, x)
+  { value: -fx, lag: x, }
 }
 
 ///|
@@ -413,8 +478,7 @@ fn collect_voiced_candidates(
   octave_cost~ : Double,
   keep_limit~ : Int32,
 ) -> Array[PitchCand] {
-  // (is_short_lag, upper_score, lg, delta)
-  let raw_peaks : Array[(Bool, Double, Int32, Double)] = []
+  let raw_peaks : Array[RawPeak] = []
   let thresh = 0.5 * voicing_threshold
   let log2_floor = @math.log2(pitch_floor)
   let log2_floor_over_fs = @math.log2(pitch_floor / sample_rate)
@@ -450,7 +514,7 @@ fn collect_voiced_candidates(
           }
           // Short lags (< 8 samples) are always prioritized and never pruned
           // because Nyquist-adjacent peaks can have small discrete curvature.
-          raw_peaks.push((lg < 8, upper_score, lg, delta))
+          raw_peaks.push({ is_short: lg < 8, upper_score, peak_lg: lg, delta, })
         }
       }
     }
@@ -459,34 +523,47 @@ fn collect_voiced_candidates(
   let n_raw = raw_peaks.length()
   if n_raw > keep_limit {
     raw_peaks.sort_by(fn(p, q) {
-      if p.0 != q.0 {
-        if p.0 {
+      if p.is_short != q.is_short {
+        if p.is_short {
           -1
         } else {
           1
         }
-      } else if p.1 > q.1 {
+      } else if p.upper_score > q.upper_score {
         -1
-      } else if p.1 < q.1 {
+      } else if p.upper_score < q.upper_score {
         1
       } else {
         0
       }
     })
   }
-  // Keep top `keep_limit` refined candidates in descending `score` order.
-  // Each entry is (score, strength, freq, log2_freq).
-  let top : Array[(Double, Double, Double, Double)] = []
+  // Reserve slot zero for the unvoiced hypothesis. Rank directly in the
+  // final candidate buffer, avoiding a second allocation and copy per frame.
+  let top : Array[PitchCand] = Array(capacity=n_raw.min(keep_limit) + 1)
+  top.push({
+    voiced: false,
+    freq: 0.0,
+    log2_freq: 0.0,
+    strength: 0.0,
+    score: 0.0,
+  })
   let margin = 0.15
   for i in 0..<n_raw {
-    let (is_short, upper_score, peak_lg, delta) = raw_peaks[i]
-    if !is_short && top.length() >= keep_limit {
-      let cutoff = top[keep_limit - 1].0
+    let { is_short, upper_score, peak_lg, delta, } = raw_peaks[i]
+    if !is_short && top.length() > keep_limit {
+      let cutoff = top[keep_limit].score
       if upper_score < cutoff - margin {
         break
       }
     }
-    let (r_val, lag) = refine_peak(rx, peak_lg, delta, halfwin~, max_depth~)
+    let { value: r_val, lag, } = refine_peak(
+      rx,
+      peak_lg,
+      delta,
+      halfwin~,
+      max_depth~,
+    )
     if r_val > 0.0 && lag > 1.0 {
       let strength = if r_val > 1.0 { 1.0 / r_val } else { r_val }
       let freq = sample_rate / lag
@@ -497,38 +574,32 @@ fn collect_voiced_candidates(
         strength - octave_cost * (log2_floor - log2_freq)
       }
       // Insertion into sorted top-k list (keep_limit is small, typically 1..15).
-      if top.length() < keep_limit {
-        top.push((score, strength, freq, log2_freq))
-        let mut k = top.length() - 1
-        while k > 0 && top[k].0 > top[k - 1].0 {
-          let tmp = top[k - 1]
-          top[k - 1] = top[k]
-          top[k] = tmp
-          k -= 1
-        }
-      } else if score > top[keep_limit - 1].0 {
-        top[keep_limit - 1] = (score, strength, freq, log2_freq)
-        let mut k = keep_limit - 1
-        while k > 0 && top[k].0 > top[k - 1].0 {
-          let tmp = top[k - 1]
-          top[k - 1] = top[k]
-          top[k] = tmp
-          k -= 1
-        }
+      let candidate : PitchCand = {
+        voiced: true,
+        freq,
+        log2_freq,
+        strength,
+        score,
       }
+      if top.length() <= keep_limit {
+        top.push(candidate)
+      } else if !(score > top[keep_limit].score) {
+        continue
+      }
+      let mut k = top.length() - 1
+      while k > 1 && score > top[k - 1].score {
+        top[k] = top[k - 1]
+        k -= 1
+      }
+      top[k] = candidate
     }
   }
-  let cands : Array[PitchCand] = [
-    { voiced: false, freq: 0.0, log2_freq: 0.0, strength: 0.0, },
-  ]
-  for c in top {
-    cands.push({ voiced: true, freq: c.2, log2_freq: c.3, strength: c.1, })
-  }
-  cands
+  top
 }
 
 ///|
 /// Praat's path-finder transition cost between two candidates.
+#inline
 fn transition_cost(
   c1 : PitchCand,
   c2 : PitchCand,
@@ -560,7 +631,7 @@ fn solve_viterbi_pitch(
   voiced_unvoiced_cost~ : Double,
 ) -> @types.PitchTier {
   let nframes = all_cands.length()
-  let frames : Array[@types.PitchFrame] = []
+  let frames : Array[@types.PitchFrame] = Array(capacity=nframes)
   if nframes == 0 {
     return { t1, dt, frames, }
   }
@@ -582,15 +653,23 @@ fn solve_viterbi_pitch(
       chosen[fi] = best_j
     }
   } else {
-    let paths : Array[FixedArray[Int32]] = []
-    let mut prev_dp : FixedArray[Double] = FixedArray::make(0, 0.0)
+    // Reuse two score rows. Store just the live back pointers for each
+    // frame, in sequence, and recover row boundaries on the reverse walk.
+    let mut width = 0
+    let mut total = 0
+    for cands in all_cands {
+      width = width.max(cands.length())
+      total += cands.length()
+    }
+    let paths = FixedArray::make(total, 0)
+    let mut prev_dp = FixedArray::make(width, 0.0)
+    let mut dp = FixedArray::make(width, 0.0)
+    let mut offset = 0
     let octave_jump_cost_scaled = octave_jump_cost * 0.01 / dt
     let voiced_unvoiced_cost_scaled = voiced_unvoiced_cost * 0.01 / dt
     for fi in 0..<nframes {
       let cands = all_cands[fi]
       let nc = cands.length()
-      let dp : FixedArray[Double] = FixedArray::make(nc, 0.0)
-      let back : FixedArray[Int32] = FixedArray::make(nc, 0)
       if fi == 0 {
         for j2 in 0..<nc {
           dp[j2] = if cands[j2].voiced {
@@ -617,7 +696,7 @@ fn solve_viterbi_pitch(
               voiced_unvoiced_cost=voiced_unvoiced_cost_scaled,
             )
           let mut best_k = 0
-          for k in 1..<prev_dp.length() {
+          for k in 1..<prev_cands.length() {
             let v = prev_dp[k] -
               transition_cost(
                 prev_cands[k],
@@ -631,14 +710,16 @@ fn solve_viterbi_pitch(
             }
           }
           dp[j2] = best + local_cost
-          back[j2] = best_k
+          paths[offset + j2] = best_k
         }
       }
-      paths.push(back)
+      offset += nc
+      let tmp = prev_dp
       prev_dp = dp
+      dp = tmp
     }
     let mut best_j = 0
-    for j in 1..<prev_dp.length() {
+    for j in 1..<all_cands[nframes - 1].length() {
       if prev_dp[j] > prev_dp[best_j] {
         best_j = j
       }
@@ -646,7 +727,8 @@ fn solve_viterbi_pitch(
     chosen[nframes - 1] = best_j
     let mut i = nframes - 1
     while i > 0 {
-      chosen[i - 1] = paths[i][chosen[i]]
+      offset -= all_cands[i].length()
+      chosen[i - 1] = paths[offset + chosen[i]]
       i -= 1
     }
   }
@@ -752,6 +834,7 @@ fn pitch_ac_core(
   global_stats? : (Double, Double),
   buffers? : FrameBuffers,
   span? : @types.AnalysisSpan,
+  workers? : Int32,
 ) -> @types.PitchTier {
   let empty : Array[@types.PitchFrame] = []
   let nx = samples.length()
@@ -779,7 +862,6 @@ fn pitch_ac_core(
     return { t1: 0.0, dt: 0.0, frames: empty, }
   }
   let nwin = halfnsamp * 2
-  let halfwin = nwin / 2
   // Lags: Praat's minimumLag / maximumLag / brent_ixmax.
   let mut minimum_lag = @math.floor_int(sample_rate / pitch_ceiling)
   if minimum_lag < 2 {
@@ -789,13 +871,10 @@ fn pitch_ac_core(
   if maximum_lag > nwin {
     maximum_lag = nwin
   }
-  let brent_ixmax = halfwin
+  let brent_ixmax = halfnsamp
   if maximum_lag < minimum_lag + 2 || brent_ixmax < maximum_lag {
     return { t1: 0.0, dt: 0.0, frames: empty, }
   }
-  // One longest period, used for the local mean and local peak.
-  let nsamp_period = @math.floor_int(sample_rate / pitch_floor)
-  let halfnsamp_period = nsamp_period / 2 + 1
   let dur = nx.to_double() / sample_rate
   guard short_term_analysis(dur, nwin.to_double() / sample_rate, dt, span?)
     is Some(sa) else {
@@ -838,9 +917,6 @@ fn pitch_ac_core(
     }
     p
   }
-  let { win, rplan, inv_wac, frame, ra, rx, .. } = scratch
-  let all_cands : Array[Array[PitchCand]] = []
-  let all_unvoiced : FixedArray[Double] = FixedArray::make(nframes, 0.0)
   let keep_limit = if octave_jump_cost == 0.0 && voiced_unvoiced_cost == 0.0 {
     1
   } else {
@@ -851,8 +927,68 @@ fn pitch_ac_core(
   } else {
     brent_ixmax
   }
-  for fi in 0..<nframes {
-    let lo = sa.low_index(fi, sample_rate)
+  let block : PitchBlock = {
+    samples,
+    base: 0,
+    grid: sa,
+    sample_rate,
+    pitch_floor,
+    global_peak,
+    minimum_lag,
+    lag_limit,
+    max_depth: if use_gaussian {
+      500
+    } else {
+      70
+    },
+    keep_limit,
+    silence_threshold,
+    voicing_threshold,
+    octave_cost,
+    candidates: Array(capacity=nframes),
+    unvoiced: FixedArray::make(nframes, 0.0),
+  }
+  PitchJob::Ac(block, scratch).analyze(workers?)
+  solve_viterbi_pitch(
+    block.candidates,
+    block.unvoiced,
+    t1,
+    dt,
+    pitch_ceiling~,
+    octave_cost~,
+    octave_jump_cost~,
+    voiced_unvoiced_cost~,
+  )
+}
+
+///|
+fn PitchBlock::run_ac(self : PitchBlock, scratch : PitchBuffers) -> Unit {
+  let {
+    samples,
+    grid: sa,
+    sample_rate,
+    pitch_floor,
+    global_peak,
+    minimum_lag,
+    lag_limit,
+    max_depth,
+    keep_limit,
+    silence_threshold,
+    voicing_threshold,
+    octave_cost,
+    candidates: all_cands,
+    unvoiced: all_unvoiced,
+    ..
+  } = self
+  let { win, rplan, inv_wac, frame, ra, rx, .. } = scratch
+  let nx = samples.length()
+  let nwin = win.length()
+  let halfnsamp = nwin / 2
+  let brent_ixmax = halfnsamp
+  let nsamp_period = @math.floor_int(sample_rate / pitch_floor)
+  let halfnsamp_period = nsamp_period / 2 + 1
+  for fi in 0..<sa.count {
+    let lo = sa.low_index(fi, sample_rate) - self.base
     // Local mean over one longest period on both sides.
     let mut m_start = lo + 1 - nsamp_period
     let mut m_end = lo + nsamp_period
@@ -938,8 +1074,8 @@ fn pitch_ac_core(
         rx,
         minimum_lag,
         lag_limit,
-        halfwin~,
-        max_depth=if use_gaussian { 500 } else { 70 },
+        halfwin=halfnsamp,
+        max_depth~,
         sample_rate~,
         voicing_threshold~,
         pitch_floor~,
@@ -948,16 +1084,6 @@ fn pitch_ac_core(
       ),
     )
   }
-  solve_viterbi_pitch(
-    all_cands,
-    all_unvoiced,
-    t1,
-    dt,
-    pitch_ceiling~,
-    octave_cost~,
-    octave_jump_cost~,
-    voiced_unvoiced_cost~,
-  )
 }
 
 ///|

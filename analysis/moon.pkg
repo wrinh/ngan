@@ -8,5 +8,6 @@ import {
 warnings = "-alert_experimental"
 
 options(
+  "native-stub": [ "pitch_threads.c" ],
   "allow-experimental-packages": [ "moonbitlang/core/simd" ],
 )

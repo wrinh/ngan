@@ -57,30 +57,38 @@ fn log2_int(n : Int32) -> Int32 {
 }
 
 ///|
+// Avoid allocating a tuple per bin when building long native FFT plans.
+#valtype
+priv struct Twiddle {
+  re : Double
+  im : Double
+}
+
+///|
 /// Exact twiddle factor `(cos(-2*pi*k/len), sin(-2*pi*k/len))` with exact
 /// cardinal axis values to avoid floating-point leakage on real/even signals.
-fn exact_twiddle(k : Int32, len : Int32) -> (Double, Double) {
+fn exact_twiddle(k : Int32, len : Int32) -> Twiddle {
   let mut m = k % len
   if m < 0 {
     m += len
   }
   if m == 0 {
-    return (1.0, 0.0)
+    return { re: 1.0, im: 0.0, }
   }
   if 2 * m == len {
-    return (-1.0, 0.0)
+    return { re: -1.0, im: 0.0, }
   }
   if len % 4 == 0 {
     let q = len / 4
     if m == q {
-      return (0.0, -1.0)
+      return { re: 0.0, im: -1.0, }
     }
     if m == 3 * q {
-      return (0.0, 1.0)
+      return { re: 0.0, im: 1.0, }
     }
   }
   let a = -2.0 * @math.PI * m.to_double() / len.to_double()
-  (@math.cos(a), @math.sin(a))
+  { re: @math.cos(a), im: @math.sin(a), }
 }
 
 ///|
@@ -194,8 +202,8 @@ fn build_tw_r4(
         tw_r4[off] = c[p]
         tw_r4[off + 1] = s[p]
         for branch in 2..<=3 {
-          let (re, im) = if branch * k <= q {
-            (c[branch * p], s[branch * p])
+          let { re, im, } = if branch * k <= q {
+            Twiddle::{ re: c[branch * p], im: s[branch * p], }
           } else {
             exact_twiddle(branch * k, step4)
           }
@@ -208,15 +216,11 @@ fn build_tw_r4(
       continue
     }
     for k in 1..<q {
-      let (w1r, w1i) = exact_twiddle(k, step4)
-      let (w2r, w2i) = exact_twiddle(2 * k, step4)
-      let (w3r, w3i) = exact_twiddle(3 * k, step4)
-      tw_r4[off] = w1r
-      tw_r4[off + 1] = w1i
-      tw_r4[off + 2] = w2r
-      tw_r4[off + 3] = w2i
-      tw_r4[off + 4] = w3r
-      tw_r4[off + 5] = w3i
+      for branch in 1..<=3 {
+        let { re, im, } = exact_twiddle(branch * k, step4)
+        tw_r4[off + 2 * branch - 2] = re
+        tw_r4[off + 2 * branch - 1] = im
+      }
       off += 6
     }
     q *= 4
@@ -281,9 +285,9 @@ fn build_unpack_twiddles(n : Int32) -> (FixedArray[Double], FixedArray[Double]) 
   let cos_u : FixedArray[Double] = FixedArray::make(quarter + 1, 0.0)
   let sin_u : FixedArray[Double] = FixedArray::make(quarter + 1, 0.0)
   for k in 0..<=quarter {
-    let (c, s) = exact_twiddle(k, n)
-    cos_u[k] = c
-    sin_u[k] = s
+    let { re, im, } = exact_twiddle(k, n)
+    cos_u[k] = re
+    sin_u[k] = im
   }
   (cos_u, sin_u)
 }
@@ -498,10 +502,14 @@ fn FftPlan::transform_forward_v128(
   }
   // Remaining stages: SoA 2-wide radix-4 butterflies with 0 shuffles.
   let tw_v = self.tw_r4_v
+  // Check the radix-4 kernel's scratch space once per transform and
+  // its twiddle span once per stage, outside the butterfly loop.
+  guard! re_v.length() >= nh && im_v.length() >= nh
   let quarter_nh = nh / 4
   let mut qh = if (self.bits & 1) == 1 { 4 } else { 2 }
   let mut tw_off = 0
   while qh <= quarter_nh {
+    guard! tw_off + 6 * qh <= tw_v.length()
     let step4 = 4 * qh
     let q2 = 2 * qh
     let q3 = 3 * qh
@@ -513,21 +521,24 @@ fn FftPlan::transform_forward_v128(
         let i1 = i0 + qh
         let i2 = i0 + q2
         let i3 = i0 + q3
-        let w1r = tw_v[tw]
-        let w1i = tw_v[tw + 1]
-        let w2r = tw_v[tw + 2]
-        let w2i = tw_v[tw + 3]
-        let w3r = tw_v[tw + 4]
-        let w3i = tw_v[tw + 5]
+        // build_tw_r4_v128 emits exactly 6 * qh vectors for this stage.
+        let w1r = tw_v.unsafe_get(tw)
+        let w1i = tw_v.unsafe_get(tw + 1)
+        let w2r = tw_v.unsafe_get(tw + 2)
+        let w2i = tw_v.unsafe_get(tw + 3)
+        let w3r = tw_v.unsafe_get(tw + 4)
+        let w3i = tw_v.unsafe_get(tw + 5)
         tw += 6
-        let a0r = re_v[i0]
-        let a0i = im_v[i0]
-        let r1 = re_v[i1]
-        let b1 = im_v[i1]
-        let r2 = re_v[i2]
-        let b2 = im_v[i2]
-        let r3 = re_v[i3]
-        let b3 = im_v[i3]
+        // Both scratch arrays hold at least nh vectors. step4 divides
+        // nh and i0..i3 all lie in [base, base + step4).
+        let a0r = re_v.unsafe_get(i0)
+        let a0i = im_v.unsafe_get(i0)
+        let r1 = re_v.unsafe_get(i1)
+        let b1 = im_v.unsafe_get(i1)
+        let r2 = re_v.unsafe_get(i2)
+        let b2 = im_v.unsafe_get(i2)
+        let r3 = re_v.unsafe_get(i3)
+        let b3 = im_v.unsafe_get(i3)
         // In bit-reversed DIT order, branch +qh gets W2 and branch +2qh gets W1.
         let t2r = @simd.f64x2_sub(
           @simd.f64x2_mul(r1, w2r),
@@ -561,14 +572,14 @@ fn FftPlan::transform_forward_v128(
         let o0i = @simd.f64x2_add(t1i, t3i)
         let o1r = @simd.f64x2_sub(t1r, t3r)
         let o1i = @simd.f64x2_sub(t1i, t3i)
-        re_v[i0] = @simd.f64x2_add(e0r, o0r)
-        im_v[i0] = @simd.f64x2_add(e0i, o0i)
-        re_v[i2] = @simd.f64x2_sub(e0r, o0r)
-        im_v[i2] = @simd.f64x2_sub(e0i, o0i)
-        re_v[i1] = @simd.f64x2_add(e1r, o1i)
-        im_v[i1] = @simd.f64x2_sub(e1i, o1r)
-        re_v[i3] = @simd.f64x2_sub(e1r, o1i)
-        im_v[i3] = @simd.f64x2_add(e1i, o1r)
+        re_v.unsafe_set(i0, @simd.f64x2_add(e0r, o0r))
+        im_v.unsafe_set(i0, @simd.f64x2_add(e0i, o0i))
+        re_v.unsafe_set(i2, @simd.f64x2_sub(e0r, o0r))
+        im_v.unsafe_set(i2, @simd.f64x2_sub(e0i, o0i))
+        re_v.unsafe_set(i1, @simd.f64x2_add(e1r, o1i))
+        im_v.unsafe_set(i1, @simd.f64x2_sub(e1i, o1r))
+        re_v.unsafe_set(i3, @simd.f64x2_sub(e1r, o1i))
+        im_v.unsafe_set(i3, @simd.f64x2_add(e1i, o1r))
       }
       base += step4
     }

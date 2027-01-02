@@ -294,10 +294,11 @@ test "interp_lag Chebyshev recurrence matches direct Boersma eq 22 formula" {
     acc
   }
   let xs : Array[Double] = [
-    2.37, 3.0, 72.0, 72.25, 72.72727, 72.9999999999995, 200.5, 317.4,
+    0.125, 1.5, 2.37, 3.0, 3.25, 68.75, 69.125, 72.0, 72.25, 72.72727, 72.9999999999995,
+    200.5, 317.4, 318.75,
   ]
   for x in xs {
-    for md in [70, 500] {
+    for md in [69, 70, 500] {
       let got = interp_lag(r, x, halfwin~, max_depth=md)
       let want = direct_interp(r, x, halfwin, md)
       assert_true(approx(got, want, 1.0e-10))
@@ -390,7 +391,13 @@ test "refine_peak converges accurately on asymmetric autocorrelation peaks" {
   let dr = 0.5 * (r[41] - r[39])
   let d2r = r[40] - r[39] + (r[40] - r[41])
   let delta = dr / d2r
-  let (val_brent, lag_brent) = refine_peak(r, 40, delta, halfwin~, max_depth=70)
+  let { value: val_brent, lag: lag_brent, } = refine_peak(
+    r,
+    40,
+    delta,
+    halfwin~,
+    max_depth=70,
+  )
   // Dense grid reference over [39.0, 41.0] at step 1e-4.
   let mut best_v = -1.0e9
   let mut best_x = 40.0

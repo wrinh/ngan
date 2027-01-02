@@ -4,7 +4,7 @@
 // Declarative CLI specification and argument parsing helpers.
 
 ///|
-pub const CLI_VERSION : String = "0.6.0"
+pub const CLI_VERSION : String = "0.6.1"
 
 ///|
 pub(all) suberror CliError {
@@ -36,7 +36,7 @@ pub fn build_command() -> @argparse.Command {
   @argparse.Command(
     "ngan",
     version=CLI_VERSION,
-    about="Praat-compatible native acoustic analysis CLI (pure MoonBit)",
+    about="Praat-compatible native acoustic analysis CLI (MoonBit)",
     subcommand_required=true,
     arg_required_else_help=true,
     flags=[
