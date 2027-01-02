@@ -376,20 +376,12 @@ fn FftPlan::transform_forward_v128(
     let kq = k + nq
     let r0 = re_v[k]
     let r1 = re_v[kq]
-    re_v[k] = @simd.i8x16_shuffle(
-      r0, r1, 0, 1, 2, 3, 4, 5, 6, 7, 16, 17, 18, 19, 20, 21, 22, 23,
-    )
-    re_v[kq] = @simd.i8x16_shuffle(
-      r0, r1, 8, 9, 10, 11, 12, 13, 14, 15, 24, 25, 26, 27, 28, 29, 30, 31,
-    )
+    re_v[k] = f64x2_lo_lo(r0, r1)
+    re_v[kq] = f64x2_hi_hi(r0, r1)
     let i0 = im_v[k]
     let i1 = im_v[kq]
-    im_v[k] = @simd.i8x16_shuffle(
-      i0, i1, 0, 1, 2, 3, 4, 5, 6, 7, 16, 17, 18, 19, 20, 21, 22, 23,
-    )
-    im_v[kq] = @simd.i8x16_shuffle(
-      i0, i1, 8, 9, 10, 11, 12, 13, 14, 15, 24, 25, 26, 27, 28, 29, 30, 31,
-    )
+    im_v[k] = f64x2_lo_lo(i0, i1)
+    im_v[kq] = f64x2_hi_hi(i0, i1)
   }
   let v_swap_a = self.v_swap_a
   let v_swap_b = self.v_swap_b
@@ -403,34 +395,18 @@ fn FftPlan::transform_forward_v128(
     let ra1 = re_v[kq]
     let rb0 = re_v[r]
     let rb1 = re_v[rq]
-    re_v[k] = @simd.i8x16_shuffle(
-      rb0, rb1, 0, 1, 2, 3, 4, 5, 6, 7, 16, 17, 18, 19, 20, 21, 22, 23,
-    )
-    re_v[kq] = @simd.i8x16_shuffle(
-      rb0, rb1, 8, 9, 10, 11, 12, 13, 14, 15, 24, 25, 26, 27, 28, 29, 30, 31,
-    )
-    re_v[r] = @simd.i8x16_shuffle(
-      ra0, ra1, 0, 1, 2, 3, 4, 5, 6, 7, 16, 17, 18, 19, 20, 21, 22, 23,
-    )
-    re_v[rq] = @simd.i8x16_shuffle(
-      ra0, ra1, 8, 9, 10, 11, 12, 13, 14, 15, 24, 25, 26, 27, 28, 29, 30, 31,
-    )
+    re_v[k] = f64x2_lo_lo(rb0, rb1)
+    re_v[kq] = f64x2_hi_hi(rb0, rb1)
+    re_v[r] = f64x2_lo_lo(ra0, ra1)
+    re_v[rq] = f64x2_hi_hi(ra0, ra1)
     let ia0 = im_v[k]
     let ia1 = im_v[kq]
     let ib0 = im_v[r]
     let ib1 = im_v[rq]
-    im_v[k] = @simd.i8x16_shuffle(
-      ib0, ib1, 0, 1, 2, 3, 4, 5, 6, 7, 16, 17, 18, 19, 20, 21, 22, 23,
-    )
-    im_v[kq] = @simd.i8x16_shuffle(
-      ib0, ib1, 8, 9, 10, 11, 12, 13, 14, 15, 24, 25, 26, 27, 28, 29, 30, 31,
-    )
-    im_v[r] = @simd.i8x16_shuffle(
-      ia0, ia1, 0, 1, 2, 3, 4, 5, 6, 7, 16, 17, 18, 19, 20, 21, 22, 23,
-    )
-    im_v[rq] = @simd.i8x16_shuffle(
-      ia0, ia1, 8, 9, 10, 11, 12, 13, 14, 15, 24, 25, 26, 27, 28, 29, 30, 31,
-    )
+    im_v[k] = f64x2_lo_lo(ib0, ib1)
+    im_v[kq] = f64x2_hi_hi(ib0, ib1)
+    im_v[r] = f64x2_lo_lo(ia0, ia1)
+    im_v[rq] = f64x2_hi_hi(ia0, ia1)
   }
   // Merged radix-4 first stage combining len = 2 and len = 4 (0 multiplications).
   if pruned {
@@ -440,35 +416,10 @@ fn FftPlan::transform_forward_v128(
       let v1 = re_v[g + 1]
       let u0 = im_v[g]
       let u1 = im_v[g + 1]
-      let r0 = @simd.i8x16_shuffle(
-        v0, v0, 0, 1, 2, 3, 4, 5, 6, 7, 16, 17, 18, 19, 20, 21, 22, 23,
-      )
-      let i0 = @simd.i8x16_shuffle(
-        u0, u0, 0, 1, 2, 3, 4, 5, 6, 7, 16, 17, 18, 19, 20, 21, 22, 23,
-      )
-      let r2_i2 = @simd.i8x16_shuffle(
-        v1, u1, 0, 1, 2, 3, 4, 5, 6, 7, 16, 17, 18, 19, 20, 21, 22, 23,
-      )
-      let i2_nr2 = @simd.i8x16_shuffle(
-        u1,
-        @simd.f64x2_neg(v1),
-        0,
-        1,
-        2,
-        3,
-        4,
-        5,
-        6,
-        7,
-        16,
-        17,
-        18,
-        19,
-        20,
-        21,
-        22,
-        23,
-      )
+      let r0 = f64x2_lo_lo(v0, v0)
+      let i0 = f64x2_lo_lo(u0, u0)
+      let r2_i2 = f64x2_lo_lo(v1, u1)
+      let i2_nr2 = f64x2_lo_lo(u1, @simd.f64x2_neg(v1))
       re_v[g] = @simd.f64x2_add(r0, r2_i2)
       re_v[g + 1] = @simd.f64x2_sub(r0, r2_i2)
       im_v[g] = @simd.f64x2_add(i0, i2_nr2)
@@ -482,51 +433,18 @@ fn FftPlan::transform_forward_v128(
       let v1 = re_v[g + 1]
       let u0 = im_v[g]
       let u1 = im_v[g + 1]
-      let r_ev = @simd.i8x16_shuffle(
-        v0, v1, 0, 1, 2, 3, 4, 5, 6, 7, 16, 17, 18, 19, 20, 21, 22, 23,
-      )
-      let r_od = @simd.i8x16_shuffle(
-        v0, v1, 8, 9, 10, 11, 12, 13, 14, 15, 24, 25, 26, 27, 28, 29, 30, 31,
-      )
-      let i_ev = @simd.i8x16_shuffle(
-        u0, u1, 0, 1, 2, 3, 4, 5, 6, 7, 16, 17, 18, 19, 20, 21, 22, 23,
-      )
-      let i_od = @simd.i8x16_shuffle(
-        u0, u1, 8, 9, 10, 11, 12, 13, 14, 15, 24, 25, 26, 27, 28, 29, 30, 31,
-      )
+      let r_ev = f64x2_lo_lo(v0, v1)
+      let r_od = f64x2_hi_hi(v0, v1)
+      let i_ev = f64x2_lo_lo(u0, u1)
+      let i_od = f64x2_hi_hi(u0, u1)
       let tr_s = @simd.f64x2_add(r_ev, r_od)
       let tr_d = @simd.f64x2_sub(r_ev, r_od)
       let ti_s = @simd.f64x2_add(i_ev, i_od)
       let ti_d = @simd.f64x2_sub(i_ev, i_od)
-      let pr = @simd.i8x16_shuffle(
-        tr_s, tr_d, 0, 1, 2, 3, 4, 5, 6, 7, 16, 17, 18, 19, 20, 21, 22, 23,
-      )
-      let qr = @simd.i8x16_shuffle(
-        tr_s, ti_d, 8, 9, 10, 11, 12, 13, 14, 15, 24, 25, 26, 27, 28, 29, 30, 31,
-      )
-      let pi = @simd.i8x16_shuffle(
-        ti_s, ti_d, 0, 1, 2, 3, 4, 5, 6, 7, 16, 17, 18, 19, 20, 21, 22, 23,
-      )
-      let qi = @simd.i8x16_shuffle(
-        ti_s,
-        @simd.f64x2_neg(tr_d),
-        8,
-        9,
-        10,
-        11,
-        12,
-        13,
-        14,
-        15,
-        24,
-        25,
-        26,
-        27,
-        28,
-        29,
-        30,
-        31,
-      )
+      let pr = f64x2_lo_lo(tr_s, tr_d)
+      let qr = f64x2_hi_hi(tr_s, ti_d)
+      let pi = f64x2_lo_lo(ti_s, ti_d)
+      let qi = f64x2_hi_hi(ti_s, @simd.f64x2_neg(tr_d))
       re_v[g] = @simd.f64x2_add(pr, qr)
       re_v[g + 1] = @simd.f64x2_sub(pr, qr)
       im_v[g] = @simd.f64x2_add(pi, qi)
@@ -1183,46 +1101,8 @@ pub fn RealFftPlan::forward_power(
     let ik = im_v[j]
     let hi_idx = quarter - j
     let lo_idx = hi_idx - 1
-    let rm = @simd.i8x16_shuffle(
-      re_v[hi_idx],
-      re_v[lo_idx],
-      0,
-      1,
-      2,
-      3,
-      4,
-      5,
-      6,
-      7,
-      24,
-      25,
-      26,
-      27,
-      28,
-      29,
-      30,
-      31,
-    )
-    let im_m = @simd.i8x16_shuffle(
-      im_v[hi_idx],
-      im_v[lo_idx],
-      0,
-      1,
-      2,
-      3,
-      4,
-      5,
-      6,
-      7,
-      24,
-      25,
-      26,
-      27,
-      28,
-      29,
-      30,
-      31,
-    )
+    let rm = f64x2_lo_hi(re_v[hi_idx], re_v[lo_idx])
+    let im_m = f64x2_lo_hi(im_v[hi_idx], im_v[lo_idx])
     let er = @simd.f64x2_add(rk, rm)
     let ei = @simd.f64x2_sub(ik, im_m)
     let or_ = @simd.f64x2_add(ik, im_m)
@@ -1334,55 +1214,13 @@ pub fn RealFftPlan::inverse_real_even(
     im_v[j] = or_
     let out_re_m = @simd.f64x2_add(er, oi)
     let hi_idx = quarter - j
-    re_v[hi_idx] = @simd.i8x16_shuffle(
-      out_re_m, re_m_prev, 0, 1, 2, 3, 4, 5, 6, 7, 24, 25, 26, 27, 28, 29, 30, 31,
-    )
-    im_v[hi_idx] = @simd.i8x16_shuffle(
-      or_, im_m_prev, 0, 1, 2, 3, 4, 5, 6, 7, 24, 25, 26, 27, 28, 29, 30, 31,
-    )
+    re_v[hi_idx] = f64x2_lo_hi(out_re_m, re_m_prev)
+    im_v[hi_idx] = f64x2_lo_hi(or_, im_m_prev)
     re_m_prev = out_re_m
     im_m_prev = or_
   }
-  re_v[qh] = @simd.i8x16_shuffle(
-    @simd.f64x2_splat(spec[quarter]),
-    re_m_prev,
-    0,
-    1,
-    2,
-    3,
-    4,
-    5,
-    6,
-    7,
-    24,
-    25,
-    26,
-    27,
-    28,
-    29,
-    30,
-    31,
-  )
-  im_v[qh] = @simd.i8x16_shuffle(
-    @simd.f64x2_splat(0.0),
-    im_m_prev,
-    0,
-    1,
-    2,
-    3,
-    4,
-    5,
-    6,
-    7,
-    24,
-    25,
-    26,
-    27,
-    28,
-    29,
-    30,
-    31,
-  )
+  re_v[qh] = f64x2_lo_hi(@simd.f64x2_splat(spec[quarter]), re_m_prev)
+  im_v[qh] = f64x2_lo_hi(@simd.f64x2_splat(0.0), im_m_prev)
   self.half_plan.transform_inverse_v128(re_v, im_v)
   unpack_real_pairs_v128(re_v, im_v, top, out)
 }
@@ -1456,46 +1294,8 @@ pub fn RealFftPlan::autocorrelation(
     let ik = im_v[j]
     let hi_idx = quarter - j
     let lo_idx = hi_idx - 1
-    let rm = @simd.i8x16_shuffle(
-      re_v[hi_idx],
-      re_v[lo_idx],
-      0,
-      1,
-      2,
-      3,
-      4,
-      5,
-      6,
-      7,
-      24,
-      25,
-      26,
-      27,
-      28,
-      29,
-      30,
-      31,
-    )
-    let im_m = @simd.i8x16_shuffle(
-      im_v[hi_idx],
-      im_v[lo_idx],
-      0,
-      1,
-      2,
-      3,
-      4,
-      5,
-      6,
-      7,
-      24,
-      25,
-      26,
-      27,
-      28,
-      29,
-      30,
-      31,
-    )
+    let rm = f64x2_lo_hi(re_v[hi_idx], re_v[lo_idx])
+    let im_m = f64x2_lo_hi(im_v[hi_idx], im_v[lo_idx])
     let pk = @simd.f64x2_add(@simd.f64x2_mul(rk, rk), @simd.f64x2_mul(ik, ik))
     let pm = @simd.f64x2_add(
       @simd.f64x2_mul(rm, rm),
@@ -1518,57 +1318,15 @@ pub fn RealFftPlan::autocorrelation(
     re_v[j] = @simd.f64x2_sub(er, oi)
     im_v[j] = or_
     let out_re_m = @simd.f64x2_add(er, oi)
-    re_v[hi_idx] = @simd.i8x16_shuffle(
-      out_re_m, re_m_prev, 0, 1, 2, 3, 4, 5, 6, 7, 24, 25, 26, 27, 28, 29, 30, 31,
-    )
-    im_v[hi_idx] = @simd.i8x16_shuffle(
-      or_, im_m_prev, 0, 1, 2, 3, 4, 5, 6, 7, 24, 25, 26, 27, 28, 29, 30, 31,
-    )
+    re_v[hi_idx] = f64x2_lo_hi(out_re_m, re_m_prev)
+    im_v[hi_idx] = f64x2_lo_hi(or_, im_m_prev)
     re_m_prev = out_re_m
     im_m_prev = or_
   }
   let rq = @simd.f64x2_extract_lane(re_v[qh], 0)
   let iq = @simd.f64x2_extract_lane(im_v[qh], 0)
-  re_v[qh] = @simd.i8x16_shuffle(
-    @simd.f64x2_splat(rq * rq + iq * iq),
-    re_m_prev,
-    0,
-    1,
-    2,
-    3,
-    4,
-    5,
-    6,
-    7,
-    24,
-    25,
-    26,
-    27,
-    28,
-    29,
-    30,
-    31,
-  )
-  im_v[qh] = @simd.i8x16_shuffle(
-    @simd.f64x2_splat(0.0),
-    im_m_prev,
-    0,
-    1,
-    2,
-    3,
-    4,
-    5,
-    6,
-    7,
-    24,
-    25,
-    26,
-    27,
-    28,
-    29,
-    30,
-    31,
-  )
+  re_v[qh] = f64x2_lo_hi(@simd.f64x2_splat(rq * rq + iq * iq), re_m_prev)
+  im_v[qh] = f64x2_lo_hi(@simd.f64x2_splat(0.0), im_m_prev)
   self.half_plan.transform_inverse_v128(re_v, im_v)
   unpack_real_pairs_v128(re_v, im_v, top + 1, ac)
 }
@@ -1664,46 +1422,8 @@ pub fn RealFftPlan::filter_real(
     let ik = im_v[j]
     let hi_idx = quarter - j
     let lo_idx = hi_idx - 1
-    let rm = @simd.i8x16_shuffle(
-      re_v[hi_idx],
-      re_v[lo_idx],
-      0,
-      1,
-      2,
-      3,
-      4,
-      5,
-      6,
-      7,
-      24,
-      25,
-      26,
-      27,
-      28,
-      29,
-      30,
-      31,
-    )
-    let im_m = @simd.i8x16_shuffle(
-      im_v[hi_idx],
-      im_v[lo_idx],
-      0,
-      1,
-      2,
-      3,
-      4,
-      5,
-      6,
-      7,
-      24,
-      25,
-      26,
-      27,
-      28,
-      29,
-      30,
-      31,
-    )
+    let rm = f64x2_lo_hi(re_v[hi_idx], re_v[lo_idx])
+    let im_m = f64x2_lo_hi(im_v[hi_idx], im_v[lo_idx])
     let er = @simd.f64x2_add(rk, rm)
     let ei = @simd.f64x2_sub(ik, im_m)
     let or_ = @simd.f64x2_add(ik, im_m)
@@ -1742,58 +1462,16 @@ pub fn RealFftPlan::filter_real(
     im_v[j] = @simd.f64x2_add(e2i, o2r)
     let out_re_m = @simd.f64x2_add(e2r, o2i)
     let out_im_m = @simd.f64x2_sub(o2r, e2i)
-    re_v[hi_idx] = @simd.i8x16_shuffle(
-      out_re_m, re_m_prev, 0, 1, 2, 3, 4, 5, 6, 7, 24, 25, 26, 27, 28, 29, 30, 31,
-    )
-    im_v[hi_idx] = @simd.i8x16_shuffle(
-      out_im_m, im_m_prev, 0, 1, 2, 3, 4, 5, 6, 7, 24, 25, 26, 27, 28, 29, 30, 31,
-    )
+    re_v[hi_idx] = f64x2_lo_hi(out_re_m, re_m_prev)
+    im_v[hi_idx] = f64x2_lo_hi(out_im_m, im_m_prev)
     re_m_prev = out_re_m
     im_m_prev = out_im_m
   }
   let gq = gains[quarter]
   let rq = @simd.f64x2_extract_lane(re_v[qh], 0) * gq
   let iq = @simd.f64x2_extract_lane(im_v[qh], 0) * gq
-  re_v[qh] = @simd.i8x16_shuffle(
-    @simd.f64x2_splat(rq),
-    re_m_prev,
-    0,
-    1,
-    2,
-    3,
-    4,
-    5,
-    6,
-    7,
-    24,
-    25,
-    26,
-    27,
-    28,
-    29,
-    30,
-    31,
-  )
-  im_v[qh] = @simd.i8x16_shuffle(
-    @simd.f64x2_splat(iq),
-    im_m_prev,
-    0,
-    1,
-    2,
-    3,
-    4,
-    5,
-    6,
-    7,
-    24,
-    25,
-    26,
-    27,
-    28,
-    29,
-    30,
-    31,
-  )
+  re_v[qh] = f64x2_lo_hi(@simd.f64x2_splat(rq), re_m_prev)
+  im_v[qh] = f64x2_lo_hi(@simd.f64x2_splat(iq), im_m_prev)
   self.half_plan.transform_inverse_v128(re_v, im_v)
   unpack_real_pairs_v128(re_v, im_v, lim, out)
 }
@@ -1968,88 +1646,12 @@ pub fn CrossCorrPlan::cross_correlation(
     let bk = im_v[j]
     let nk_hi = nh - j
     let nk_lo = nk_hi - 1
-    let ck = @simd.i8x16_shuffle(
-      re_v[nk_hi],
-      re_v[nk_lo],
-      0,
-      1,
-      2,
-      3,
-      4,
-      5,
-      6,
-      7,
-      24,
-      25,
-      26,
-      27,
-      28,
-      29,
-      30,
-      31,
-    )
-    let dk = @simd.i8x16_shuffle(
-      im_v[nk_hi],
-      im_v[nk_lo],
-      0,
-      1,
-      2,
-      3,
-      4,
-      5,
-      6,
-      7,
-      24,
-      25,
-      26,
-      27,
-      28,
-      29,
-      30,
-      31,
-    )
+    let ck = f64x2_lo_hi(re_v[nk_hi], re_v[nk_lo])
+    let dk = f64x2_lo_hi(im_v[nk_hi], im_v[nk_lo])
     let m_hi = quarter - j
     let m_lo = m_hi - 1
-    let am = @simd.i8x16_shuffle(
-      re_v[m_hi],
-      re_v[m_lo],
-      0,
-      1,
-      2,
-      3,
-      4,
-      5,
-      6,
-      7,
-      24,
-      25,
-      26,
-      27,
-      28,
-      29,
-      30,
-      31,
-    )
-    let bm = @simd.i8x16_shuffle(
-      im_v[m_hi],
-      im_v[m_lo],
-      0,
-      1,
-      2,
-      3,
-      4,
-      5,
-      6,
-      7,
-      24,
-      25,
-      26,
-      27,
-      28,
-      29,
-      30,
-      31,
-    )
+    let am = f64x2_lo_hi(re_v[m_hi], re_v[m_lo])
+    let bm = f64x2_lo_hi(im_v[m_hi], im_v[m_lo])
     // nm = half + k -> aligned at quarter + j!
     let cm = re_v[quarter + j]
     let dm = im_v[quarter + j]
@@ -2093,12 +1695,8 @@ pub fn CrossCorrPlan::cross_correlation(
     im_v[j] = @simd.f64x2_add(e2i, o2r)
     let out_re_m = @simd.f64x2_add(e2r, o2i)
     let out_im_m = @simd.f64x2_sub(o2r, e2i)
-    re_v[m_hi] = @simd.i8x16_shuffle(
-      out_re_m, re_m_prev, 0, 1, 2, 3, 4, 5, 6, 7, 24, 25, 26, 27, 28, 29, 30, 31,
-    )
-    im_v[m_hi] = @simd.i8x16_shuffle(
-      out_im_m, im_m_prev, 0, 1, 2, 3, 4, 5, 6, 7, 24, 25, 26, 27, 28, 29, 30, 31,
-    )
+    re_v[m_hi] = f64x2_lo_hi(out_re_m, re_m_prev)
+    im_v[m_hi] = f64x2_lo_hi(out_im_m, im_m_prev)
     re_m_prev = out_re_m
     im_m_prev = out_im_m
   }
@@ -2109,46 +1707,8 @@ pub fn CrossCorrPlan::cross_correlation(
   let dq = @simd.f64x2_extract_lane(im_v[quarter + qh], 0)
   let pr = 0.5 * (aq * dq + bq * cq)
   let pi = 0.25 * (cq * cq + dq * dq - aq * aq - bq * bq)
-  re_v[qh] = @simd.i8x16_shuffle(
-    @simd.f64x2_splat(pr),
-    re_m_prev,
-    0,
-    1,
-    2,
-    3,
-    4,
-    5,
-    6,
-    7,
-    24,
-    25,
-    26,
-    27,
-    28,
-    29,
-    30,
-    31,
-  )
-  im_v[qh] = @simd.i8x16_shuffle(
-    @simd.f64x2_splat(-pi),
-    im_m_prev,
-    0,
-    1,
-    2,
-    3,
-    4,
-    5,
-    6,
-    7,
-    24,
-    25,
-    26,
-    27,
-    28,
-    29,
-    30,
-    31,
-  )
+  re_v[qh] = f64x2_lo_hi(@simd.f64x2_splat(pr), re_m_prev)
+  im_v[qh] = f64x2_lo_hi(@simd.f64x2_splat(-pi), im_m_prev)
   match self.half_plan {
     Some(hp) => hp.transform_inverse_v128(re_v, im_v)
     None => ()

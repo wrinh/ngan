@@ -44,10 +44,12 @@ The analysis routines are derived from Praat. See the [Praat parity notes](#praa
 ## Quick start (MoonBit)
 
 ```bash
-moon check --target all               # typecheck native & wasm-gc
-moon test                             # run all unit, whitebox, blackbox & README doc tests
-moon run cmd/main                     # CLI demo: synthesize a vowel, analyze it
-moon build --target wasm-gc --release # produce _build/wasm-gc/release/build/web/web.wasm
+moon check --target all                        # typecheck native & wasm-gc
+moon test                                      # run all unit, whitebox, blackbox & README doc tests
+moon run cmd/main                              # CLI demo: synthesize a vowel, analyze it
+moon build --target wasm-gc --release          # produce _build/wasm-gc/release/build/web/web.wasm
+moon build cmd/ngan --target native --release  # produce standalone native CLI binary
+moon test --target native cmd/ngan             # run native CLI & WAV codec tests
 ```
 
 The CLI demo prints (synthetic two-formant vowel, 219.2 Hz voicing, 16 kHz):
@@ -257,6 +259,17 @@ npm --prefix npm run build
 npm --prefix npm test
 ```
 
+## Native CLI (`cmd/ngan`)
+
+A standalone native CLI compiled with MoonBit's `native` backend lives in [`cmd/ngan/`](cmd/ngan/README.md). It ships with a zero-dependency pure-MoonBit RIFF/WAVE decoder & encoder (8/16/24/32-bit PCM, 32/64-bit IEEE float, `WAVE_FORMAT_EXTENSIBLE`, multi-channel selection/downmix, and `stdin` piping via `-`) and exposes 14 subcommands (`info`, `pitch`, `intensity`, `formants`, `voice-report`, `cpps`, `harmonicity`, `spectrogram`, `mfcc`, `spectral`, `silences`, `segments`, `psola`, `analyze`) outputting JSON, CSV, TSV, human-readable text, Praat `.TextGrid`, or resynthesized `.wav`.
+
+```bash
+moon build cmd/ngan --target native --release
+./_build/native/release/build/cmd/ngan/ngan analyze -f text speech.wav
+./_build/native/release/build/cmd/ngan/ngan voice-report --cpps -f json --pretty speech.wav
+./_build/native/release/build/cmd/ngan/ngan psola --pitch-shift 3 --duration-factor 1.1 speech.wav -o shifted.wav
+```
+
 ## Package layout
 
 ```text
@@ -265,11 +278,12 @@ ngan
 ├── lib.mbt               # analyze_intensity / analyze_pitch / analyze_formants / analyze_all / ...
 ├── types/                # shared result types + Semitone/ERB/Mel/Bark conversions
 ├── math/                 # Complex, Bessel I0, Durand-Kerner polynomial roots, libm re-exports
-├── dsp/                  # SoA V128 SIMD radix-4/radix-2 FFT, half-length real FFT/IFFT & cross-correlation, Kaiser/Hann/Gaussian windows, V128 polyphase sinc resampler, V128 Burg LPC
+├── dsp/                  # SoA V128 SIMD radix-4/radix-2 FFT, target-aware f64x2 lane shuffles, half-length real FFT/IFFT & cross-correlation, Kaiser/Hann/Gaussian windows, V128 polyphase sinc resampler, V128 Burg LPC
 ├── analysis/             # intensity, pitch (ac/cc/filtered ac), harmonicity, point_process, jitter/shimmer & voice breaks, formants & tracking, spectrogram, cepstrum/CPPS, Mel/Bark/MFCC, TD-PSOLA, ltas, spectral_features, segment_summary
 ├── textgrid/             # Praat .TextGrid parser & serializer (Long, Short, Chronological)
 ├── web/                  # WASM-GC FFI boundary (web.mbt) powering @wrinh/ngan
 ├── npm/                  # TypeScript npm SDK, Web Worker wrapper, chunked analysis & AudioWorklet streaming
+├── cmd/ngan/             # standalone native CLI (`supported_targets = "native"`, pure MoonBit WAV codec)
 └── cmd/main              # demo executable
 ```
 
@@ -331,6 +345,13 @@ CI compares the SDK with [frozen Praat 6.1.38 outputs](npm/test/fixtures/) for A
 [Praat 7.0 fixtures](npm/test/fixtures/praat7.json) also cover all detected Burg frequencies and bandwidths at default settings, six shimmer measures, CPPS fits and every MFCC coefficient on the test clips. To regenerate with Praat 7.0, run `praat --utf8 --run npm/scripts/praat7.praat > npm/test/fixtures/praat7.json` from the repository root. Keep the two signed little-endian PCM files unchanged.
 
 After `npm --prefix npm ci` and `npm --prefix npm run build`, run `node npm/node_modules/playwright/cli.js install chromium firefox webkit` once, then `npm --prefix npm run test:browser`. CI runs the real SDK, Web Audio, workers and AudioWorklet in each engine. See [joining long recordings](npm/README.md#joining-long-recordings) for frame counts, overlap and the bounded resampling policy.
+
+### Native CLI vs Praat 7.0 (Windows x64, 5.0 s / 16 kHz WAV)
+
+Comparing the compiled native CLI (`ngan.exe`, ~1.1 MB, MSVC `/O2`) against native **Praat 7.0** on an identical 5.0 s 16 kHz mono WAV (80,000 samples, two 0.3 s unvoiced breaks):
+
+- **End-to-end CLI wall-clock** (startup + WAV decode + analysis + output, interleaved medians of 5 runs): `ngan.exe` beats `Praat.exe --run` on **14 of 15 commands** (**1.88×–7.18× faster**), aided by ~21 ms startup+load vs ~82 ms for Praat.
+- **In-process pure compute** (`ngan` `@bench.monotonic_clock` vs Praat `stopwatch`): `ngan` native outperforms Praat 7.0 C++ on `BarkSpectrogram` (**21.1×**), `MFCC` (**2.35×**), `MelSpectrogram` (**2.28×**), `Intensity` (**1.52×**), and `Formant (burg)` (**1.09×**). Full tables live in [`cmd/ngan/README.md`](cmd/ngan/README.md#performance-vs-praat-70).
 
 ### Historical v0.5.0 results
 

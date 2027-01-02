@@ -38,10 +38,12 @@
 ## 快速开始（MoonBit）
 
 ```bash
-moon check --target all               # 检查 native 与 wasm-gc 目标类型
-moon test                             # 运行全部单元测试、白盒/黑盒测试与 README 文档测试
-moon run cmd/main                     # 运行 CLI 示例：合成元音并执行分析
-moon build --target wasm-gc --release # 构建 _build/wasm-gc/release/build/web/web.wasm
+moon check --target all                        # 检查 native 与 wasm-gc 目标类型
+moon test                                      # 运行全部单元测试、白盒/黑盒测试与 README 文档测试
+moon run cmd/main                              # 运行 CLI 示例：合成元音并执行分析
+moon build --target wasm-gc --release          # 构建 _build/wasm-gc/release/build/web/web.wasm
+moon build cmd/ngan --target native --release  # 构建独立原生 CLI 可执行文件
+moon test --target native cmd/ngan             # 运行原生 CLI 与 WAV 编解码测试
 ```
 
 ## MoonBit 使用示例
@@ -236,6 +238,17 @@ npm --prefix npm run build
 npm --prefix npm test
 ```
 
+## 原生 CLI（`cmd/ngan`）
+
+[`cmd/ngan/`](cmd/ngan/README.md) 目录提供基于 MoonBit `native` 后端编译的独立命令行工具（约 1.1 MB，零外部运行时或音频库依赖）。内置纯 MoonBit RIFF/WAVE 解码与编码器（支持 8/16/24/32-bit PCM、32/64-bit IEEE Float、`WAVE_FORMAT_EXTENSIBLE`、多声道混音/指定声道与 `-` 标准输入管道），包含 14 个子命令（`info`、`pitch`、`intensity`、`formants`、`voice-report`、`cpps`、`harmonicity`、`spectrogram`、`mfcc`、`spectral`、`silences`、`segments`、`psola`、`analyze`），支持输出 JSON、CSV、TSV、可读文本、Praat `.TextGrid` 及重合成 `.wav`。
+
+```bash
+moon build cmd/ngan --target native --release
+./_build/native/release/build/cmd/ngan/ngan analyze -f text speech.wav
+./_build/native/release/build/cmd/ngan/ngan voice-report --cpps -f json --pretty speech.wav
+./_build/native/release/build/cmd/ngan/ngan psola --pitch-shift 3 --duration-factor 1.1 speech.wav -o shifted.wav
+```
+
 ## 项目结构
 
 ```text
@@ -244,11 +257,12 @@ ngan
 ├── lib.mbt               # analyze_intensity / analyze_pitch / analyze_formants / analyze_all 等导出
 ├── types/                # 公共结果结构体与 Semitone/ERB/Mel/Bark 刻度换算
 ├── math/                 # 复数、Bessel I0、Durand-Kerner 多项式求根与 libm 封装
-├── dsp/                  # SoA V128 SIMD 基4/基2 FFT、半长实数 FFT/IFFT 与互相关、Kaiser/Hann/Gaussian 窗、V128 多相 sinc 重采样、V128 Burg LPC
+├── dsp/                  # SoA V128 SIMD 基4/基2 FFT、跨后端 f64x2 通道重排、半长实数 FFT/IFFT 与互相关、Kaiser/Hann/Gaussian 窗、V128 多相 sinc 重采样、V128 Burg LPC
 ├── analysis/             # 音强、基频(ac/cc/filtered ac)、HNR、声门脉冲、Jitter/Shimmer/断音、共振峰与跟踪、语谱图、倒谱/CPPS、Mel/Bark/MFCC、TD-PSOLA、LTAS、谱倾斜、TextGrid 汇总
 ├── textgrid/             # Praat .TextGrid 解析器与序列化器（Long / Short / Chronological）
 ├── web/                  # WASM-GC FFI 边界包（web.mbt），产出 @wrinh/ngan 的 ngan.wasm
 ├── npm/                  # TypeScript SDK（@wrinh/ngan）、Web Worker 封装、长音频分块与 AudioWorklet 流式捕获
+├── cmd/ngan/             # 独立原生 CLI（`supported_targets = "native"`，纯 MoonBit WAV 编解码）
 └── cmd/main              # 命令行合成元音演示程序
 ```
 
@@ -291,6 +305,13 @@ CI 使用 [Praat 6.1.38 的固定参考数据](npm/test/fixtures/) 检查 AC/CC 
 | Change gender | 1.475 / 1.550 | 2.750 / 3.250 | 2.250 / 2.500 |
 
 通过 `npm --prefix npm run test:browser` 复测。设置 `NGAN_BROWSER_BASELINE` 为可信旧构建的 `dist` 绝对路径，可交替测量新旧版本。表中数据来自本轮与上一轮开发构建的交替测试，未设固定耗时门槛，机器负载会影响结果。
+
+### 原生 CLI 与 Praat 7.0 性能对比（Windows x64，5.0 s / 16 kHz WAV）
+
+在同机 Windows x64 上对比 `ngan.exe`（`native --release`，MSVC `/O2`，约 1.1 MB）与原生 **Praat 7.0**（5.0 秒 16 kHz 单声道 WAV，80,000 采样点，含两段 0.3 秒停顿）：
+
+- **端到端 CLI 耗时**（进程启动 + WAV 解码 + 分析 + 输出，交替 5 轮中位数）：`ngan.exe` 在 **15 项中赢了 14 项（快 1.88×～7.18×）**，其中仅启动+读盘为 `20.89 ms` vs Praat `81.95 ms`。
+- **纯进程内计算耗时**（`ngan` `@bench.monotonic_clock` vs Praat `stopwatch`）：`ngan` native 在 `BarkSpectrogram`（**21.10×**）、`MFCC`（**2.35×**）、`MelSpectrogram`（**2.28×**）、`Intensity`（**1.52×**）和 `Formant (burg)`（**1.09×**）上超越原生 C++ Praat 7.0。完整对比表见 [`cmd/ngan/README.md`](cmd/ngan/README.md#performance-vs-praat-70)。
 
 ### v0.5.0 历史测试结果
 

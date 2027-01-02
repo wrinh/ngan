@@ -162,10 +162,7 @@ pub fn BurgPlan::solve_with_gain(
         let bj = b_v[idx]
         let cur_fn = @simd.f64x2_sub(fj, @simd.f64x2_mul(kv, bj))
         b_v[idx] = @simd.f64x2_sub(bj, @simd.f64x2_mul(kv, fj))
-        f_v[idx - 1] = @simd.i8x16_shuffle(
-          prev_fn, cur_fn, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21,
-          22, 23,
-        )
+        f_v[idx - 1] = f64x2_hi_lo(prev_fn, cur_fn)
         prev_fn = cur_fn
       }
       if (len & 1) == 1 {
