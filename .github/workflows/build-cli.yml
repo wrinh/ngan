@@ -6,6 +6,11 @@ on:
     tags:
       - 'v*'
   workflow_dispatch:
+    inputs:
+      release_tag:
+        description: 'Optional existing Git tag (e.g. v0.6.1) to package and attach to GitHub Release'
+        required: false
+        type: string
 
 permissions:
   contents: read
@@ -20,23 +25,17 @@ jobs:
         include:
           - os: ubuntu-latest
             target: linux-x64
-            ext: ''
-            archive: tar.gz
           - os: ubuntu-24.04-arm
             target: linux-arm64
-            ext: ''
-            archive: tar.gz
           - os: macos-latest
             target: macos-arm64
-            ext: ''
-            archive: tar.gz
           - os: windows-latest
             target: windows-x64
-            ext: '.exe'
-            archive: zip
 
     steps:
       - uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.release_tag || github.ref }}
 
       - name: Install MoonBit (Unix)
         if: runner.os != 'Windows'
@@ -61,65 +60,83 @@ jobs:
       - name: Build native CLI (release)
         run: moon build cmd/ngan --target native --release
 
-      - name: Smoke test binary (Unix)
+      - name: Smoke test and package archive (Unix)
         if: runner.os != 'Windows'
         shell: bash
+        env:
+          INPUT_RELEASE_TAG: ${{ inputs.release_tag }}
         run: |
-          BIN="_build/native/release/build/cmd/ngan/ngan"
+          # MoonBit emits `ngan.exe` on native targets across all OSes.
+          if [ -f "_build/native/release/build/cmd/ngan/ngan.exe" ]; then
+            BIN="_build/native/release/build/cmd/ngan/ngan.exe"
+          else
+            BIN="_build/native/release/build/cmd/ngan/ngan"
+          fi
           chmod +x "$BIN"
           VER="$("$BIN" --version)"
           echo "Built ngan $VER"
           "$BIN" --help > /dev/null
-          if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
-            TAG_VER="${GITHUB_REF_NAME#v}"
+
+          TAG=""
+          if [ -n "$INPUT_RELEASE_TAG" ]; then
+            TAG="$INPUT_RELEASE_TAG"
+          elif [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
+            TAG="${GITHUB_REF_NAME}"
+          fi
+
+          if [ -n "$TAG" ]; then
+            TAG_VER="${TAG#v}"
             if [ "$VER" != "$TAG_VER" ]; then
               echo "CLI version ($VER) does not match tag ($TAG_VER)"
               exit 1
             fi
-          fi
-
-      - name: Smoke test binary (Windows)
-        if: runner.os == 'Windows'
-        shell: pwsh
-        run: |
-          $bin = "_build\native\release\build\cmd\ngan\ngan.exe"
-          $ver = (& $bin --version).Trim()
-          Write-Host "Built ngan $ver"
-          & $bin --help | Out-Null
-          if ($env:GITHUB_REF -like "refs/tags/v*") {
-            $tagVer = $env:GITHUB_REF_NAME.Substring(1)
-            if ($ver -ne $tagVer) {
-              Write-Error "CLI version ($ver) does not match tag ($tagVer)"
-              exit 1
-            }
-          }
-
-      - name: Package archive (Unix)
-        if: runner.os != 'Windows'
-        shell: bash
-        run: |
-          VERSION="${GITHUB_REF_NAME}"
-          if [[ "${GITHUB_REF}" != refs/tags/v* ]]; then
+            VERSION="$TAG"
+          else
             VERSION="dev-${GITHUB_SHA::7}"
           fi
+
           STAGE="dist/ngan-${VERSION}-${{ matrix.target }}"
           mkdir -p "$STAGE"
-          cp "_build/native/release/build/cmd/ngan/ngan" "$STAGE/ngan"
+          cp "$BIN" "$STAGE/ngan"
           chmod +x "$STAGE/ngan"
           cp LICENSE cmd/ngan/README.md "$STAGE/"
           ARCHIVE="ngan-${VERSION}-${{ matrix.target }}.tar.gz"
           tar -C dist -czf "dist/${ARCHIVE}" "ngan-${VERSION}-${{ matrix.target }}"
           (cd dist && (sha256sum "${ARCHIVE}" 2>/dev/null || shasum -a 256 "${ARCHIVE}") > "${ARCHIVE}.sha256")
 
-      - name: Package archive (Windows)
+      - name: Smoke test and package archive (Windows)
         if: runner.os == 'Windows'
         shell: pwsh
+        env:
+          INPUT_RELEASE_TAG: ${{ inputs.release_tag }}
         run: |
-          $version = if ($env:GITHUB_REF -like "refs/tags/v*") { $env:GITHUB_REF_NAME } else { "dev-" + $env:GITHUB_SHA.Substring(0, 7) }
+          $bin = "_build\native\release\build\cmd\ngan\ngan.exe"
+          $ver = (& $bin --version).Trim()
+          Write-Host "Built ngan $ver"
+          & $bin --help | Out-Null
+
+          $tag = ""
+          if (-not [string]::IsNullOrEmpty($env:INPUT_RELEASE_TAG)) {
+            $tag = $env:INPUT_RELEASE_TAG
+          } elseif ($env:GITHUB_REF -like "refs/tags/v*") {
+            $tag = $env:GITHUB_REF_NAME
+          }
+
+          if (-not [string]::IsNullOrEmpty($tag)) {
+            $tagVer = $tag.TrimStart('v')
+            if ($ver -ne $tagVer) {
+              Write-Error "CLI version ($ver) does not match tag ($tagVer)"
+              exit 1
+            }
+            $version = $tag
+          } else {
+            $version = "dev-" + $env:GITHUB_SHA.Substring(0, 7)
+          }
+
           $dirName = "ngan-$version-${{ matrix.target }}"
           $stage = Join-Path "dist" $dirName
           New-Item -ItemType Directory -Force -Path $stage | Out-Null
-          Copy-Item "_build\native\release\build\cmd\ngan\ngan.exe" (Join-Path $stage "ngan.exe")
+          Copy-Item $bin (Join-Path $stage "ngan.exe")
           Copy-Item "LICENSE", "cmd\ngan\README.md" $stage
           $archive = "$dirName.zip"
           $archivePath = Join-Path "dist" $archive
@@ -140,7 +157,7 @@ jobs:
   release:
     name: Publish CLI to GitHub Release
     needs: build
-    if: startsWith(github.ref, 'refs/tags/v')
+    if: startsWith(github.ref, 'refs/tags/v') || inputs.release_tag != ''
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -165,8 +182,9 @@ jobs:
       - name: Upload assets to GitHub Release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          INPUT_RELEASE_TAG: ${{ inputs.release_tag }}
         run: |
-          TAG="${GITHUB_REF_NAME}"
+          TAG="${INPUT_RELEASE_TAG:-${GITHUB_REF_NAME}}"
           if gh release view "$TAG" >/dev/null 2>&1; then
             gh release upload "$TAG" release-assets/* --clobber
           else
